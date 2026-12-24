@@ -6,7 +6,7 @@
 
 A parent-facing web dashboard and Node.js server for managing paired devices. The server provides account and device APIs, admin and subscription flows, and real-time communication between authorized clients and devices.
 
-[🌐 Live Website](https://parents-control-website-ctia.onrender.com) · [✨ Features](#-features) · [🧱 Architecture](#-architecture) · [🚀 Getting Started](#-getting-started) · [🔐 Security & Privacy](#-security--privacy)
+[🌐 Live Website](https://parents-control-h3bk.onrender.com) · [✨ Features](#-features) · [🧱 Architecture](#-architecture) · [🚀 Getting Started](#-getting-started) · [🔐 Security & Privacy](#-security--privacy)
 
 </div>
 
@@ -150,7 +150,7 @@ The project includes Render-oriented configuration and an example `APP_URL`. For
 - **Environment:** configure MongoDB, JWT secrets, `NODE_ENV=production`, and all required provider variables in the host dashboard.
 - **CORS:** set `CORS_ORIGINS` to the exact trusted website origins; do not rely on a wildcard in production.
 
-Live website referenced by the repository: [parents-control-website-ctia.onrender.com](https://parents-control-website-ctia.onrender.com).
+Live website referenced by the repository: [parents-control-h3bk.onrender.com](https://parents-control-h3bk.onrender.com).
 
 ## 🔐 Security & Privacy
 

@@ -38,7 +38,7 @@ Admin account already exists: admin@yourdomain.com
 
 ### Step 3: Login as Admin
 
-1. Go to: `https://parents-control-website-ctia.onrender.com/login.html`
+1. Go to: `https://parents-control-h3bk.onrender.com/login.html`
 
 2. Enter admin credentials:
    - **Email:** admin@yourdomain.com (from .env)

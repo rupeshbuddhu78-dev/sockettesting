@@ -215,7 +215,7 @@
         })();
 
         const API_BASE = window.location.origin.includes('localhost') || window.location.protocol === 'file:'
-            ? 'https://parents-control-website-ctia.onrender.com'
+            ? 'https://parents-control-h3bk.onrender.com'
             : window.location.origin;
         const params = new URLSearchParams(window.location.search);
         let DEVICE_ID = (params.get('id') || params.get('deviceId') || localStorage.getItem('monitoring_id') || '').toString().trim().toUpperCase();

@@ -240,7 +240,7 @@
         const urlParams = new URLSearchParams(window.location.search);
         const deviceId = (urlParams.get('id') || localStorage.getItem('monitoring_id') || '').toString().trim();
 
-        const SERVER_URL = 'https://parents-control-website-ctia.onrender.com';
+        const SERVER_URL = 'https://parents-control-h3bk.onrender.com';
         const STORAGE_KEY = `whatsapp_spy_v7_${deviceId}`;
 
         const API_CONTACTS = `${SERVER_URL}/api/chat_contacts?childId=${encodeURIComponent(deviceId)}&app=whatsapp`;

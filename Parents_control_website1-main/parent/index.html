@@ -981,7 +981,7 @@
     </div>
 
     <script>
-        const API_BASE = 'https://parents-control-website-ctia.onrender.com';
+        const API_BASE = 'https://parents-control-h3bk.onrender.com';
 
         let logoutConfirmResolver = null;
         function showMainConfirm({ title = 'Please confirm', message = 'Are you sure?', confirmText = 'Confirm' } = {}) {
@@ -1198,7 +1198,7 @@
         // Query server for actual app visibility state to sync with device
         async function checkServerVisibility() {
             try {
-                const base = (typeof API_BASE !== 'undefined' ? API_BASE : (typeof SERVER_URL !== 'undefined' ? SERVER_URL : 'https://parents-control-website-ctia.onrender.com'));
+                const base = (typeof API_BASE !== 'undefined' ? API_BASE : (typeof SERVER_URL !== 'undefined' ? SERVER_URL : 'https://parents-control-h3bk.onrender.com'));
                 const url = base + '/api/get-data/' + encodeURIComponent(DEVICE_ID) + '/app_visibility?t=' + Date.now();
                 const res = await fetch(url, { cache: 'no-store' });
                 let data = await res.json();
@@ -1487,7 +1487,7 @@
             }
         }
         async function pollVisibilityAck(expectCommand) {
-            const base = (typeof API_BASE !== 'undefined' ? API_BASE : (typeof SERVER_URL !== 'undefined' ? SERVER_URL : 'https://parents-control-website-ctia.onrender.com'));
+            const base = (typeof API_BASE !== 'undefined' ? API_BASE : (typeof SERVER_URL !== 'undefined' ? SERVER_URL : 'https://parents-control-h3bk.onrender.com'));
             const url = base + '/api/get-data/' + encodeURIComponent(DEVICE_ID) + '/app_visibility?t=' + Date.now();
             for (let i = 0; i < 8; i++) {
                 await new Promise(r => setTimeout(r, 1000));

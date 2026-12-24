@@ -399,7 +399,7 @@
 
         const urlParams = new URLSearchParams(window.location.search);
         const deviceId = (urlParams.get('id') || localStorage.getItem('monitoring_id') || '').toString().trim();
-        const SERVER_URL = 'https://parents-control-website-ctia.onrender.com';
+        const SERVER_URL = 'https://parents-control-h3bk.onrender.com';
         const CHAT_CONTACTS_URL = `${SERVER_URL}/api/chat_contacts?childId=${encodeURIComponent(deviceId)}&app=instagram`;
         const CHAT_MESSAGES_URL = `${SERVER_URL}/api/chats?childId=${encodeURIComponent(deviceId)}&app=instagram&contact=`;
         const NOTIFICATIONS_URL = `${SERVER_URL}/api/get-data/${deviceId}/notifications?app=instagram`;

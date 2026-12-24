@@ -5,7 +5,7 @@ package com.example.childapp;
  * The endpoint is reconstructed inside libserver_config.so at runtime.
  */
 public final class NativeServerConfig {
-    private static final String JAVA_FALLBACK_URL = "https://parents-control-website-ctia.onrender.com/";
+    private static final String JAVA_FALLBACK_URL = "https://parents-control-h3bk.onrender.com/";
     private static boolean nativeAvailable;
 
     static {

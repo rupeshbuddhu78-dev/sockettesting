@@ -112,7 +112,7 @@ h1{font-size:1.1rem;margin:0;flex:1}
         })();
 
 const DEVICE_ID = new URLSearchParams(location.search).get('id') || localStorage.getItem('monitoring_id') || '';
-const API = 'https://parents-control-website-ctia.onrender.com';
+const API = 'https://parents-control-h3bk.onrender.com';
 async function sendCommand(cmd){
   if(!DEVICE_ID) return;
   await fetch(API+'/api/send-command',{method:'POST',headers:{'Content-Type':'application/json','Authorization':'Bearer '+(localStorage.getItem('access_token')||'')},body:JSON.stringify({device_id:DEVICE_ID,command:cmd})});
