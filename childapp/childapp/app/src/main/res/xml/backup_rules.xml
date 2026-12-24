@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<full-backup-content>
+    <!-- Exclude all shared preferences from backup to protect device credentials -->
+    <exclude domain="sharedpref" path="."/>
+    <!-- Exclude device files -->
+    <exclude domain="file" path="."/>
+    <!-- Exclude database -->
+    <exclude domain="database" path="."/>
+</full-backup-content>

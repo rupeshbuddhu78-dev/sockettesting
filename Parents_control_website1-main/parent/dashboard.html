@@ -1,0 +1,843 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+<script>
+/* Auth fetch: attach JWT + auto-refresh on 401 (fixes mid-session logout / dead buttons) */
+(function(){
+  try {
+    var F = window.fetch;
+    var refreshing = null;
+    function getAccess(){ try { return localStorage.getItem('access_token')||''; } catch(e){ return ''; } }
+    function getRefresh(){ try { return localStorage.getItem('refresh_token')||''; } catch(e){ return ''; } }
+    function setTokens(a,r){
+      try {
+        if(a) localStorage.setItem('access_token', a);
+        if(r) localStorage.setItem('refresh_token', r);
+      } catch(e){}
+    }
+    function apiBaseFrom(u){
+      try {
+        if(/^https?:\/\//i.test(u)){ var x=new URL(u); return x.origin; }
+      } catch(e){}
+      return (window.API_BASE||window.SERVER_URL||window.BASE_URL||location.origin||'').replace(/\/$/,'');
+    }
+    function doRefresh(base){
+      if(refreshing) return refreshing;
+      var rt = getRefresh();
+      if(!rt) return Promise.reject(new Error('no refresh'));
+      refreshing = F.call(window, (base||location.origin) + '/api/auth/refresh', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ refreshToken: rt })
+      }).then(function(res){
+        return res.json().then(function(d){ return { ok: res.ok, d: d }; });
+      }).then(function(x){
+        refreshing = null;
+        if(!x.ok || !(x.d.accessToken||x.d.access_token)) throw new Error('refresh failed');
+        var a = x.d.accessToken || x.d.access_token;
+        var r = x.d.refreshToken || x.d.refresh_token || rt;
+        setTokens(a, r);
+        return a;
+      }).catch(function(e){ refreshing = null; throw e; });
+      return refreshing;
+    }
+    window.fetch = function(input, init){
+      init = init || {};
+      var url = typeof input === 'string' ? input : ((input && input.url) || '');
+      var isApi = url.indexOf('/api/') !== -1;
+      var isRefresh = url.indexOf('/api/auth/refresh') !== -1;
+      if(isApi && !isRefresh){
+        try {
+          var t = getAccess();
+          if(t){
+            var h = new Headers(init.headers || {});
+            if(!h.has('Authorization')) h.set('Authorization', 'Bearer ' + t);
+            init.headers = h;
+          }
+        } catch(e){}
+      }
+      return F.call(this, input, init).then(function(res){
+        if(!isApi || isRefresh || res.status !== 401) return res;
+        var base = apiBaseFrom(url);
+        return doRefresh(base).then(function(newTok){
+          var h2 = new Headers(init.headers || {});
+          h2.set('Authorization', 'Bearer ' + newTok);
+          init.headers = h2;
+          return F.call(window, input, init);
+        }).catch(function(){
+          // refresh failed — only clear if both tokens bad; avoid aggressive logout loops
+          return res;
+        });
+      });
+    };
+  } catch(e){}
+})();
+</script>
+
+
+
+
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Parent Dashboard</title>
+    <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
+    <style>
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        :root {
+            --bg-gradient: linear-gradient(135deg, #fceef5 0%, #e0c3fc 50%, #8ec5fc 100%);
+            --glass-bg: rgba(255, 245, 250, 0.65);
+            --card-bg: rgba(255, 250, 252, 0.95);
+            --glass-border: rgba(255, 255, 255, 0.8);
+            --text-main: #1d1d1f;
+            --text-muted: #6e6e73;
+            --primary: #0066ff;
+            --online: #34c759;
+            --offline: #ff3b30;
+            --warning: #ff9500;
+            --input-bg: #f2f2f7;
+            --shadow: 0 10px 30px rgba(0, 0, 0, 0.05);
+            --shadow-sm: 0 4px 12px rgba(0, 0, 0, 0.03);
+        }
+        [data-theme="dark"] {
+            --bg-gradient: linear-gradient(135deg, #0f0c29 0%, #302b63 50%, #24243e 100%);
+            --glass-bg: rgba(15, 15, 20, 0.55);
+            --card-bg: rgba(30, 30, 35, 0.95);
+            --glass-border: rgba(255, 255, 255, 0.1);
+            --text-main: #ffffff;
+            --text-muted: #a0aec0;
+            --primary: #00f3ff;
+            --online: #00e676;
+            --offline: #ff4757;
+            --warning: #ff9800;
+            --input-bg: #2a2a35;
+            --shadow: 0 10px 30px rgba(0, 0, 0, 0.5);
+            --shadow-sm: 0 4px 12px rgba(0, 0, 0, 0.3);
+        }
+        body {
+            background: var(--bg-gradient);
+            background-attachment: fixed;
+            color: var(--text-main);
+            font-family: 'Plus Jakarta Sans', sans-serif;
+            min-height: 100vh;
+            padding: 20px;
+        }
+        .top-bar {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            margin-bottom: 20px;
+            padding: 15px 20px;
+            background: var(--card-bg);
+            border-radius: 20px;
+            border: 1px solid var(--glass-border);
+            box-shadow: var(--shadow);
+            max-width: 900px;
+            margin-left: auto;
+            margin-right: auto;
+        }
+        .top-bar h2 { font-size: 1.2rem; font-weight: 800; }
+        .top-bar .user-info { display: flex; align-items: center; gap: 12px; }
+        .top-bar .user-name { font-size: 0.85rem; color: var(--text-muted); font-weight: 600; }
+        .top-bar .user-id { font-size: 0.7rem; color: var(--text-muted); opacity: 0.7; font-family: monospace; }
+        .btn-logout {
+            background: rgba(255, 59, 48, 0.1);
+            color: var(--offline);
+            border: none;
+            padding: 8px 16px;
+            border-radius: 10px;
+            font-weight: 700;
+            cursor: pointer;
+            font-family: inherit;
+            font-size: 0.8rem;
+        }
+        .btn-add-device-top {
+            background: var(--primary);
+            color: white;
+            border: none;
+            padding: 8px 16px;
+            border-radius: 10px;
+            font-weight: 700;
+            cursor: pointer;
+            font-family: inherit;
+            font-size: 0.8rem;
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+        }
+        .btn-add-device-top:hover { opacity: 0.9; }
+        .container {
+            max-width: 900px;
+            margin: 0 auto;
+        }
+        .device-grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+            gap: 16px;
+            margin-bottom: 20px;
+        }
+        .device-card {
+            background: var(--card-bg);
+            border-radius: 20px;
+            padding: 20px;
+            border: 1px solid var(--glass-border);
+            box-shadow: var(--shadow-sm);
+            cursor: pointer;
+            transition: transform 0.2s, border-color 0.2s;
+        }
+        .device-card:hover { transform: translateY(-3px); border-color: var(--primary); }
+        .device-card .device-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; }
+        .device-card .device-name { font-weight: 700; font-size: 1rem; }
+        .device-card .device-id { font-size: 0.75rem; color: var(--text-muted); }
+        .status-dot { width: 10px; height: 10px; border-radius: 50%; }
+        .status-dot.online { background: var(--online); box-shadow: 0 0 8px var(--online); }
+        .status-dot.offline { background: var(--offline); }
+        .device-card .device-meta { display: flex; gap: 12px; margin-top: 10px; }
+        .device-card .meta-item { font-size: 0.75rem; color: var(--text-muted); }
+        .empty-state {
+            text-align: center;
+            padding: 60px 20px;
+            background: var(--card-bg);
+            border-radius: 20px;
+            border: 1px solid var(--glass-border);
+        }
+        .empty-state i { font-size: 3rem; color: var(--text-muted); margin-bottom: 16px; }
+        .empty-state h3 { margin-bottom: 8px; }
+        .empty-state p { color: var(--text-muted); font-size: 0.9rem; }
+        .add-device-btn {
+            display: inline-block;
+            margin-top: 16px;
+            padding: 12px 24px;
+            background: var(--primary);
+            color: white;
+            border: none;
+            border-radius: 12px;
+            font-weight: 700;
+            cursor: pointer;
+            font-family: inherit;
+        }
+        .subscription-banner {
+            background: linear-gradient(135deg, rgba(0, 102, 255, 0.1), rgba(175, 82, 222, 0.1));
+            border: 1px solid rgba(0, 102, 255, 0.2);
+            border-radius: 16px;
+            padding: 16px 20px;
+            margin-bottom: 16px;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+        }
+        .subscription-banner .sub-text { font-size: 0.85rem; font-weight: 600; }
+        .subscription-banner .sub-btn {
+            background: var(--primary);
+            color: white;
+            border: none;
+            padding: 8px 16px;
+            border-radius: 10px;
+            font-weight: 700;
+            cursor: pointer;
+            font-family: inherit;
+            font-size: 0.8rem;
+        }
+        .modal-overlay {
+            display: none;
+            position: fixed;
+            top: 0; left: 0; width: 100%; height: 100%;
+            background: rgba(0, 0, 0, 0.5);
+            backdrop-filter: blur(5px);
+            z-index: 1000;
+            justify-content: center;
+            align-items: center;
+        }
+        .modal-content {
+            background: var(--card-bg);
+            border-radius: 24px;
+            padding: 30px;
+            width: 90%;
+            max-width: 400px;
+            border: 1px solid var(--glass-border);
+        }
+        .modal-content h3 { margin-bottom: 20px; }
+        .modal-content input {
+            width: 100%;
+            padding: 14px;
+            background: var(--input-bg);
+            border: 2px solid transparent;
+            border-radius: 12px;
+            color: var(--text-main);
+            font-size: 1rem;
+            font-family: inherit;
+            outline: none;
+            margin-bottom: 16px;
+        }
+        .modal-content input:focus { border-color: var(--primary); }
+        .modal-actions { display: flex; gap: 10px; }
+        .modal-actions button { flex: 1; padding: 12px; border-radius: 12px; font-weight: 700; cursor: pointer; font-family: inherit; border: none; }
+        .modal-actions .btn-cancel { background: var(--input-bg); color: var(--text-main); }
+        .modal-actions .btn-confirm { background: var(--primary); color: white; }
+    
+        /* ===== Responsive layout ===== */
+        .top-bar {
+            display: flex;
+            flex-wrap: wrap;
+            justify-content: space-between;
+            align-items: center;
+            gap: 12px;
+            margin-bottom: 16px;
+            padding: 14px 18px;
+            background: var(--card-bg);
+            border-radius: 18px;
+            border: 1px solid var(--glass-border);
+            box-shadow: var(--shadow);
+            max-width: 1100px;
+            margin-left: auto;
+            margin-right: auto;
+            width: 100%;
+        }
+        .top-bar h2 {
+            font-size: 1.15rem;
+            font-weight: 800;
+            flex: 1 1 auto;
+            min-width: 140px;
+        }
+        .top-bar .user-info {
+            display: flex;
+            flex-wrap: wrap;
+            align-items: center;
+            justify-content: flex-end;
+            gap: 10px;
+            flex: 1 1 auto;
+        }
+        .top-bar .user-text {
+            text-align: right;
+            min-width: 0;
+        }
+        .btn-add-device-top, .btn-logout {
+            white-space: nowrap;
+            flex: 0 0 auto;
+            padding: 10px 14px;
+            border-radius: 12px;
+            font-size: 0.8rem;
+            font-weight: 700;
+            border: none;
+            cursor: pointer;
+            font-family: inherit;
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+        }
+        .btn-add-device-top {
+            background: var(--primary);
+            color: #fff;
+        }
+        .btn-logout {
+            background: rgba(255, 59, 48, 0.1);
+            color: var(--offline);
+        }
+        .container {
+            max-width: 1100px;
+            margin: 0 auto;
+            width: 100%;
+        }
+        /* Plan row: text left, View Plans button right on laptop */
+        .plan-row {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            flex-wrap: wrap;
+            gap: 12px;
+            width: 100%;
+        }
+        .plan-row .plan-left {
+            display: flex;
+            align-items: center;
+            gap: 12px;
+            flex: 1 1 220px;
+            min-width: 0;
+        }
+        .plan-row .plan-cta {
+            flex: 0 0 auto;
+            margin-left: auto;
+        }
+        .plan-row .plan-cta button,
+        .btn-view-plans {
+            background: var(--primary);
+            color: #fff;
+            border: none;
+            padding: 10px 20px;
+            border-radius: 10px;
+            font-weight: 700;
+            cursor: pointer;
+            font-family: inherit;
+            font-size: 0.8rem;
+            white-space: nowrap;
+        }
+        .device-grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+            gap: 16px;
+            margin-bottom: 20px;
+        }
+        @media (min-width: 900px) {
+            .top-bar { padding: 16px 24px; }
+            .plan-row .plan-cta { margin-left: auto; }
+            .device-grid { grid-template-columns: repeat(2, 1fr); }
+        }
+        @media (min-width: 1100px) {
+            .device-grid { grid-template-columns: repeat(3, 1fr); }
+        }
+        @media (max-width: 640px) {
+            body { padding: 10px !important; }
+            .top-bar {
+                flex-direction: row;
+                flex-wrap: wrap;
+                align-items: center;
+                padding: 8px 10px;
+                border-radius: 12px;
+                gap: 8px;
+            }
+            .top-bar h2 {
+                font-size: 0.95rem;
+                text-align: left;
+                width: auto;
+                flex: 1 1 auto;
+            }
+            .top-bar .user-info {
+                width: 100%;
+                justify-content: stretch;
+                gap: 6px;
+            }
+            .top-bar .user-text {
+                text-align: left;
+                width: 100%;
+                order: 0;
+            }
+            .btn-add-device-top, .btn-logout {
+                flex: 1 1 calc(50% - 4px);
+                justify-content: center;
+                padding: 8px 8px;
+                font-size: 0.72rem;
+                border-radius: 8px;
+            }
+            #premiumStatusSection { margin-bottom: 10px !important; }
+            #premiumActive, #premiumInactive {
+                padding: 8px 10px !important;
+                border-radius: 10px !important;
+            }
+            .plan-row {
+                flex-direction: row;
+                align-items: center;
+                flex-wrap: nowrap;
+                gap: 8px;
+            }
+            .plan-row .plan-left { flex: 1 1 auto; gap: 8px; }
+            .plan-row .plan-left > div:first-child {
+                width: 28px !important;
+                height: 28px !important;
+                border-radius: 8px !important;
+            }
+            .plan-row .plan-cta {
+                margin-left: 0;
+                width: auto;
+                flex: 0 0 auto;
+            }
+            .plan-row .plan-cta button,
+            .btn-view-plans {
+                width: auto;
+                padding: 7px 10px;
+                font-size: 0.7rem;
+                border-radius: 8px;
+            }
+            .empty-state {
+                padding: 22px 14px;
+                border-radius: 12px;
+            }
+            .empty-state i { font-size: 1.6rem; margin-bottom: 8px; }
+            .add-device-btn {
+                margin-top: 10px;
+                padding: 8px 14px;
+                border-radius: 8px;
+                font-size: 0.8rem;
+            }
+            .device-grid {
+                grid-template-columns: 1fr;
+                gap: 10px;
+            }
+            .device-card {
+                padding: 12px;
+                border-radius: 12px;
+            }
+        }
+</style>
+</head>
+<body>
+    <div class="top-bar">
+        <h2><i class="fa-solid fa-shield-halved"></i> My Devices</h2>
+        <div class="user-info">
+            <div class="user-text">
+                <div class="user-name" id="userName">Loading...</div>
+                <div class="user-id" id="userId"></div>
+            </div>
+            <button type="button" class="btn-add-device-top" onclick="showAddDevice()"><i class="fa-solid fa-plus"></i> Add Device</button>
+            <button type="button" class="btn-logout" onclick="logout()"><i class="fa-solid fa-right-from-bracket"></i> Logout</button>
+        </div>
+    </div>
+
+    <div class="container">
+        <!-- Premium Status Section -->
+        <div id="premiumStatusSection" style="display:none; margin-bottom: 16px;">
+            <!-- Active Premium -->
+            <div id="premiumActive" style="display:none; background: linear-gradient(135deg, rgba(0, 200, 83, 0.1), rgba(0, 230, 118, 0.1)); border: 1px solid rgba(0, 200, 83, 0.3); border-radius: 16px; padding: 16px 20px;">
+                <div class="plan-row">
+                    <div class="plan-left">
+                        <div style="width: 40px; height: 40px; background: linear-gradient(135deg, #00c853, #00e676); border-radius: 12px; display: flex; align-items: center; justify-content: center;">
+                            <i class="fa-solid fa-crown" style="color: white; font-size: 1.1rem;"></i>
+                        </div>
+                        <div>
+                            <div style="font-size: 0.9rem; font-weight: 700; color: #00c853;">Premium Active</div>
+                            <div id="premiumPlanName" style="font-size: 0.75rem; color: var(--text-muted);">Plan: --</div>
+                        </div>
+                    </div>
+                    <div style="text-align: right;">
+                        <div id="premiumExpiry" style="font-size: 0.75rem; color: var(--text-muted);">Expires: --</div>
+                        <a href="/plans" style="font-size: 0.75rem; color: var(--primary); font-weight: 600; text-decoration: none;">Manage Plan →</a>
+                    </div>
+                </div>
+            </div>
+            
+            <!-- No Premium -->
+            <div id="premiumInactive" style="display:none; background: linear-gradient(135deg, rgba(0, 102, 255, 0.1), rgba(175, 82, 222, 0.1)); border: 1px solid rgba(0, 102, 255, 0.2); border-radius: 16px; padding: 16px 20px;">
+                <div class="plan-row">
+                    <div class="plan-left">
+                        <div style="width: 40px; height: 40px; background: linear-gradient(135deg, #0066ff, #af52de); border-radius: 12px; display: flex; align-items: center; justify-content: center;">
+                            <i class="fa-solid fa-crown" style="color: white; font-size: 1.1rem;"></i>
+                        </div>
+                        <div>
+                            <div style="font-size: 0.9rem; font-weight: 700;">Upgrade to Premium</div>
+                            <div style="font-size: 0.75rem; color: var(--text-muted);">Unlock more devices & features</div>
+                        </div>
+                    </div>
+                    <div class="plan-cta">
+                        <button type="button" class="btn-view-plans" onclick="window.location.href='/plans'">View Plans</button>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        <div id="deviceGrid" class="device-grid"></div>
+
+        <div id="emptyState" class="empty-state" style="display:none;">
+            <i class="fa-solid fa-mobile-screen"></i>
+            <h3>No Devices Yet</h3>
+            <p>Install the child app on a device and pair it to start monitoring.</p>
+            <button class="add-device-btn" onclick="showAddDevice()"><i class="fa-solid fa-plus"></i> Add Device</button>
+        </div>
+    </div>
+
+    <!-- Add Device Modal -->
+    <div id="addDeviceModal" class="modal-overlay">
+        <div class="modal-content">
+            <h3><i class="fa-solid fa-plus-circle"></i> Add Device</h3>
+            <p style="font-size:0.85rem;color:var(--text-muted);margin-bottom:16px;">Enter the Device ID shown on the child app.</p>
+            <input type="text" id="newDeviceId" placeholder="e.g. ABC12345" autocomplete="off">
+            <div class="modal-actions">
+                <button class="btn-cancel" onclick="closeAddDevice()">Cancel</button>
+                <button class="btn-confirm" onclick="addDevice()">Add</button>
+            </div>
+        </div>
+    </div>
+
+    <script>
+        const API_BASE = window.location.origin;
+        let currentUser = null;
+
+        // Auth check
+        (function checkAuth() {
+            const token = localStorage.getItem('access_token');
+            if (!token) { window.location.href='/login'; return; }
+            try {
+                currentUser = JSON.parse(localStorage.getItem('user') || '{}');
+                if (currentUser.role === 'ADMIN') { window.location.href='/admin-dashboard'; return; }
+                document.getElementById('userName').textContent = currentUser.name || currentUser.email || 'User';
+                document.getElementById('userId').textContent = 'ID: ' + (currentUser.email || currentUser._id || 'N/A');
+            } catch (e) { window.location.href='/login'; }
+        })();
+
+        async function loadDashboard() {
+            // REFRESH_DEVICES_FROM_SERVER — admin delete ke baad localStorage purana na dikhe
+            try {
+                const meRes = await fetch((window.API_BASE||window.SERVER_URL||'') + '/api/auth/me', {
+                    headers: { 'Authorization': 'Bearer ' + (localStorage.getItem('access_token')||'') }
+                });
+                if (meRes.ok) {
+                    const meData = await meRes.json();
+                    if (meData.user) {
+                        currentUser = meData.user;
+                        localStorage.setItem('user', JSON.stringify(meData.user));
+                    }
+                }
+            } catch (e) { console.warn('me refresh', e); }
+
+            try {
+                const devRes = await fetch((window.API_BASE||window.SERVER_URL||'') + '/api/parent/devices', {
+                    headers: { 'Authorization': 'Bearer ' + (localStorage.getItem('access_token')||'') },
+                    cache: 'no-store'
+                });
+                if (devRes.ok) {
+                    const devData = await devRes.json();
+                    if (Array.isArray(devData.devices)) {
+                        if (!currentUser) currentUser = JSON.parse(localStorage.getItem('user')||'{}');
+                        currentUser.devices = devData.devices;
+                        localStorage.setItem('user', JSON.stringify(currentUser));
+                        // Clear monitoring_id if deleted
+                        var mid = (localStorage.getItem('monitoring_id')||'').toUpperCase();
+                        var up = devData.devices.map(function(d){return String(d).toUpperCase();});
+                        if (mid && up.indexOf(mid) < 0) localStorage.removeItem('monitoring_id');
+                    }
+                }
+            } catch (e2) { console.warn('devices refresh', e2); }
+
+
+            try {
+                // Check subscription
+                const subRes = await authFetch('/api/subscription/status');
+                if (subRes.ok) {
+                    const subData = await subRes.json();
+                    const premiumSection = document.getElementById('premiumStatusSection');
+                    const premiumActive = document.getElementById('premiumActive');
+                    const premiumInactive = document.getElementById('premiumInactive');
+                    
+                    premiumSection.style.display = 'block';
+                    
+                    if (subData.hasActiveSubscription && subData.subscription) {
+                        // Show active premium
+                        premiumActive.style.display = 'block';
+                        premiumInactive.style.display = 'none';
+                        
+                        const plan = subData.subscription.planId;
+                        const planName = plan ? plan.name : 'Premium';
+                        const expiryDate = subData.subscription.expiryDate 
+                            ? new Date(subData.subscription.expiryDate).toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' })
+                            : '--';
+                        
+                        document.getElementById('premiumPlanName').textContent = `Plan: ${planName}`;
+                        document.getElementById('premiumExpiry').textContent = `Expires: ${expiryDate}`;
+                    } else {
+                        // Show upgrade prompt
+                        premiumActive.style.display = 'none';
+                        premiumInactive.style.display = 'flex';
+                    }
+                }
+            } catch (e) {}
+
+            // Load devices
+            const devices = currentUser.devices || [];
+            const grid = document.getElementById('deviceGrid');
+            const empty = document.getElementById('emptyState');
+
+            if (devices.length === 0) {
+                grid.style.display = 'none';
+                empty.style.display = 'block';
+                return;
+            }
+
+            empty.style.display = 'none';
+            grid.style.display = 'grid';
+            grid.innerHTML = '';
+
+            for (const deviceId of devices) {
+                try {
+                    const res = await fetch(`${API_BASE}/api/device-status/${encodeURIComponent(deviceId)}`, { cache: 'no-store' });
+                    const data = await res.json();
+                    const lastSeenMs = Number(data.lastSeen) || 0;
+                    const lastSeenAge = lastSeenMs ? Date.now() - lastSeenMs : Number.POSITIVE_INFINITY;
+                    const isOnline = lastSeenAge >= 0 && lastSeenAge < 60000;
+                    const card = document.createElement('div');
+                    card.className = 'device-card';
+                    card.onclick = () => openDevice(deviceId);
+                    card.innerHTML = `
+                        <div class="device-header">
+                            <div>
+                                <div class="device-name">${data.model || deviceId}</div>
+                                <div class="device-id">${deviceId}</div>
+                            </div>
+                            <div class="status-dot ${isOnline ? 'online' : 'offline'}"></div>
+                        </div>
+                        <div class="device-meta">
+                            <span class="meta-item"><i class="fa-solid fa-battery-half"></i> ${data.battery != null ? data.battery : 0}%</span>
+                            <span class="meta-item"><i class="fa-solid fa-android"></i> ${data.version || '--'}</span>
+                            <span class="meta-item">${isOnline ? 'Online' : ('Offline' + (lastSeenMs ? ' · Last seen ' + new Date(lastSeenMs).toLocaleString() : ' · Never seen'))}</span>
+                        </div>
+                    `;
+                    grid.appendChild(card);
+                } catch (e) {
+                    // Show card even if status fetch fails
+                    const card = document.createElement('div');
+                    card.className = 'device-card';
+                    card.onclick = () => openDevice(deviceId);
+                    card.innerHTML = `
+                        <div class="device-header">
+                            <div><div class="device-name">${deviceId}</div><div class="device-id">Status unknown</div></div>
+                            <div class="status-dot offline"></div>
+                        </div>
+                    `;
+                    grid.appendChild(card);
+                }
+            }
+        }
+
+        function openDevice(deviceId) {
+            localStorage.setItem('monitoring_id', deviceId);
+            window.location.href='/index';
+        }
+
+        function showAddDevice() {
+            document.getElementById('addDeviceModal').style.display = 'flex';
+        }
+
+        function closeAddDevice() {
+            document.getElementById('addDeviceModal').style.display = 'none';
+            document.getElementById('newDeviceId').value = '';
+        }
+
+        async function addDevice() {
+            const deviceId = document.getElementById('newDeviceId').value.trim().toUpperCase();
+            if (!deviceId) return alert('Enter a device ID');
+
+            try {
+                const res = await authFetch('/api/parent/add-device', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ deviceId }),
+                });
+                const data = await res.json();
+                if (!res.ok) throw new Error(data.error || 'Failed');
+
+                // Update local user
+                if (!currentUser.devices) currentUser.devices = [];
+                currentUser.devices.push(deviceId);
+                localStorage.setItem('user', JSON.stringify(currentUser));
+                
+                // Set device ID and redirect to device dashboard
+                localStorage.setItem('monitoring_id', deviceId);
+                window.location.href = '/index';
+            } catch (e) {
+                alert(e.message);
+            }
+        }
+
+        async function authFetch(url, options = {}) {
+            const token = localStorage.getItem('access_token');
+            const headers = { ...options.headers, 'Authorization': `Bearer ${token}` };
+            const res = await fetch(API_BASE + url, { ...options, headers });
+            if (res.status === 401) {
+                // Try refresh
+                const refreshed = await tryRefresh();
+                if (refreshed) {
+                    const newToken = localStorage.getItem('access_token');
+                    headers.Authorization = `Bearer ${newToken}`;
+                    return fetch(API_BASE + url, { ...options, headers });
+                }
+                window.location.href='/login';
+            }
+            return res;
+        }
+
+        async function tryRefresh() {
+            try {
+                const refreshToken = localStorage.getItem('refresh_token');
+                if (!refreshToken) return false;
+                const res = await fetch(`${API_BASE}/api/auth/refresh`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ refreshToken }),
+                });
+                if (!res.ok) return false;
+                const data = await res.json();
+                localStorage.setItem('access_token', data.accessToken);
+                localStorage.setItem('refresh_token', data.refreshToken);
+                return true;
+            } catch (e) { return false; }
+        }
+
+        async function logout() {
+            try {
+                const token = localStorage.getItem('access_token');
+                const refreshToken = localStorage.getItem('refresh_token');
+                await fetch(`${API_BASE}/api/auth/logout`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${token}` },
+                    body: JSON.stringify({ refreshToken }),
+                });
+            } catch (e) {}
+            localStorage.removeItem('access_token');
+            localStorage.removeItem('refresh_token');
+            localStorage.removeItem('user');
+            window.location.href='/login';
+        }
+
+        loadDashboard();
+        // New device: refresh cards often for 90s so model/battery appear without manual refresh
+        var _dashFast = setInterval(loadDashboard, 5000);
+        setTimeout(function(){ clearInterval(_dashFast); }, 90000);
+
+
+        // ── REAL-TIME STATUS via Socket.IO ──
+        // Prevents status flicker by using server-pushed events
+        (function setupDashboardSocket() {
+            try {
+                if (typeof io === 'undefined') {
+                    var s = document.createElement('script');
+                    s.src = '/socket.io/socket.io.js';
+                    s.onload = function() { setupDashboardSocket(); };
+                    document.head.appendChild(s);
+                    return;
+                }
+                var sock = io(window.location.origin, { transports: ['websocket', 'polling'], reconnection: true, reconnectionDelay: 3000, timeout: 30000 });
+                sock.on('connect', function() {
+                    sock.emit('join-room', { room: 'ADMIN', role: 'parent' });
+                    // Join all user device rooms for real-time status
+                    var devices = (currentUser && currentUser.devices) || [];
+                    devices.forEach(function(d) { sock.emit('join-room', { room: d, role: 'parent' }); });
+                });
+                // Debounce map: deviceId -> timer
+                var _timers = {};
+                sock.on('device-status', function(payload) {
+                    if (!payload || !payload.deviceId) return;
+                    var devId = String(payload.deviceId).toUpperCase();
+                    clearTimeout(_timers[devId]);
+                    if (payload.isOnline && payload.lastSeen && Date.now() - Number(payload.lastSeen) >= 0 && Date.now() - Number(payload.lastSeen) < 60000) {
+                        // Online events are accepted only while their heartbeat is fresh.
+                        updateDeviceCardStatus(devId, true);
+                    } else {
+                        // Offline: wait 8s to avoid flicker
+                        _timers[devId] = setTimeout(function() {
+                            updateDeviceCardStatus(devId, false);
+                        }, 8000);
+                    }
+                });
+                // Re-fetch dashboard data periodically (backup)
+                setInterval(function() { loadDashboard(); }, 60000);
+            } catch (e) {}
+        })();
+
+        function updateDeviceCardStatus(deviceId, isOnline) {
+            var cards = document.querySelectorAll('.device-card');
+            cards.forEach(function(card) {
+                var idEl = card.querySelector('.device-id');
+                if (idEl && idEl.textContent.trim().toUpperCase() === deviceId) {
+                    var dot = card.querySelector('.status-dot');
+                    if (dot) {
+                        dot.className = 'status-dot ' + (isOnline ? 'online' : 'offline');
+                    }
+                    var metaItems = card.querySelectorAll('.meta-item');
+                    metaItems.forEach(function(m) {
+                        if (m.textContent.trim() === 'Online' || m.textContent.trim() === 'Offline') {
+                            m.textContent = isOnline ? 'Online' : 'Offline';
+                        }
+                    });
+                }
+            });
+        }
+    </script>
+</body>
+</html>

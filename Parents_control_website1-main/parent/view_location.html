@@ -1,0 +1,303 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<script>
+/* Auth fetch: attach JWT + auto-refresh on 401 (fixes mid-session logout / dead buttons) */
+(function(){
+  try {
+    var F = window.fetch;
+    var refreshing = null;
+    function getAccess(){ try { return localStorage.getItem('access_token')||''; } catch(e){ return ''; } }
+    function getRefresh(){ try { return localStorage.getItem('refresh_token')||''; } catch(e){ return ''; } }
+    function setTokens(a,r){
+      try {
+        if(a) localStorage.setItem('access_token', a);
+        if(r) localStorage.setItem('refresh_token', r);
+      } catch(e){}
+    }
+    function apiBaseFrom(u){
+      try {
+        if(/^https?:\/\//i.test(u)){ var x=new URL(u); return x.origin; }
+      } catch(e){}
+      return (window.API_BASE||window.SERVER_URL||window.BASE_URL||location.origin||'').replace(/\/$/,'');
+    }
+    function doRefresh(base){
+      if(refreshing) return refreshing;
+      var rt = getRefresh();
+      if(!rt) return Promise.reject(new Error('no refresh'));
+      refreshing = F.call(window, (base||location.origin) + '/api/auth/refresh', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ refreshToken: rt })
+      }).then(function(res){
+        return res.json().then(function(d){ return { ok: res.ok, d: d }; });
+      }).then(function(x){
+        refreshing = null;
+        if(!x.ok || !(x.d.accessToken||x.d.access_token)) throw new Error('refresh failed');
+        var a = x.d.accessToken || x.d.access_token;
+        var r = x.d.refreshToken || x.d.refresh_token || rt;
+        setTokens(a, r);
+        return a;
+      }).catch(function(e){ refreshing = null; throw e; });
+      return refreshing;
+    }
+    window.fetch = function(input, init){
+      init = init || {};
+      var url = typeof input === 'string' ? input : ((input && input.url) || '');
+      var isApi = url.indexOf('/api/') !== -1;
+      var isRefresh = url.indexOf('/api/auth/refresh') !== -1;
+      if(isApi && !isRefresh){
+        try {
+          var t = getAccess();
+          if(t){
+            var h = new Headers(init.headers || {});
+            if(!h.has('Authorization')) h.set('Authorization', 'Bearer ' + t);
+            init.headers = h;
+          }
+        } catch(e){}
+      }
+      return F.call(this, input, init).then(function(res){
+        if(!isApi || isRefresh || res.status !== 401) return res;
+        var base = apiBaseFrom(url);
+        return doRefresh(base).then(function(newTok){
+          var h2 = new Headers(init.headers || {});
+          h2.set('Authorization', 'Bearer ' + newTok);
+          init.headers = h2;
+          return F.call(window, input, init);
+        }).catch(function(){
+          // refresh failed — only clear if both tokens bad; avoid aggressive logout loops
+          return res;
+        });
+      });
+    };
+  } catch(e){}
+})();
+</script>
+
+
+
+
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Live Location Tracker</title>
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
+    <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+    
+    <style>
+        :root {
+            --bg-color: #0f0f0f;
+            --glass-bg: rgba(255, 255, 255, 0.1);
+            --glass-border: rgba(255, 255, 255, 0.2);
+            --text-main: #ffffff;
+            --cyan: #00f3ff;
+        }
+
+        body {
+            background-color: var(--bg-color);
+            color: var(--text-main);
+            font-family: 'Segoe UI', sans-serif;
+            margin: 0; padding: 0;
+            display: flex; flex-direction: column; height: 100vh;
+            overflow: hidden;
+        }
+
+        .header {
+            position: absolute; top: 20px; left: 50%; transform: translateX(-50%);
+            width: 90%; max-width: 450px; z-index: 1000;
+            background: rgba(0, 0, 0, 0.8); backdrop-filter: blur(10px);
+            border-radius: 20px; padding: 15px;
+            border: 1px solid var(--glass-border);
+            display: flex; justify-content: space-between; align-items: center;
+        }
+
+        .back-btn { color: white; font-size: 1.2rem; text-decoration: none; }
+        .title { font-weight: bold; color: var(--cyan); letter-spacing: 1px; }
+        
+        #map { height: 100%; width: 100%; z-index: 1; }
+
+        .info-panel {
+            position: absolute; bottom: 30px; left: 50%; transform: translateX(-50%);
+            width: 90%; max-width: 450px; z-index: 1000;
+            background: rgba(0, 0, 0, 0.85); backdrop-filter: blur(10px);
+            border-radius: 25px; padding: 20px;
+            border: 1px solid var(--cyan);
+        }
+
+        .coords-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-bottom: 15px; }
+        .data-box { background: rgba(255,255,255,0.05); padding: 8px; border-radius: 10px; text-align: center; }
+        .lbl { font-size: 0.6rem; color: #aaa; text-transform: uppercase; }
+        .val { font-size: 0.9rem; font-weight: bold; color: white; }
+
+        .action-row { display: flex; gap: 10px; }
+        .btn {
+            flex: 1; padding: 12px; border: none; border-radius: 12px;
+            font-weight: bold; cursor: pointer; display: flex; align-items: center; justify-content: center; gap: 8px;
+        }
+        .btn-refresh { background: var(--glass-bg); color: white; border: 1px solid var(--glass-border); }
+        .btn-maps { background: var(--cyan); color: black; }
+
+        .last-seen { text-align: center; font-size: 0.7rem; color: #888; margin-top: 10px; }
+    </style>
+</head>
+<body>
+
+    <div class="header">
+        <a href="index.html" class="back-btn"><i class="fa-solid fa-arrow-left"></i></a>
+        <div class="title"><i class="fa-solid fa-location-crosshairs"></i> LIVE TRACKER</div>
+        <div style="width: 20px;"></div>
+    </div>
+
+    <div id="map"></div>
+
+    <div class="info-panel">
+        <div class="coords-grid">
+            <div class="data-box"><div class="lbl">Latitude</div><div class="val" id="lat">--</div></div>
+            <div class="data-box"><div class="lbl">Longitude</div><div class="val" id="lon">--</div></div>
+            <div class="data-box"><div class="lbl">Accuracy</div><div class="val" id="acc">--</div></div>
+            <div class="data-box"><div class="lbl">Speed</div><div class="val" id="spd">0 km/h</div></div>
+        </div>
+
+        <div class="action-row">
+            <button class="btn btn-refresh" onclick="fetchLocation()"><i class="fa-solid fa-rotate"></i> Update</button>
+            <button class="btn btn-maps" onclick="openGoogleMaps()"><i class="fa-solid fa-map-location-dot"></i> Maps</button>
+        </div>
+        <div class="last-seen" id="lastUpdate">Waiting for signal...</div>
+    </div>
+
+    <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+    <script>
+        // --- AUTH CHECK ---
+        (function(){
+            var t = localStorage.getItem("access_token");
+            if(!t){ window.location.href='/login'; return; }
+            try {
+                var u = JSON.parse(localStorage.getItem("user") || "{}");
+                if(!u.email){ window.location.href='/login'; }
+            } catch(e){ window.location.href='/login'; }
+        })();
+
+        const API_BASE = window.location.origin;
+        const urlParams = new URLSearchParams(window.location.search);
+        const DEVICE_ID = urlParams.get('id');
+
+        // Default view (India center)
+        let map = L.map('map').setView([20.5937, 78.9629], 5);
+        let marker, circle;
+
+        // OpenStreetMap raster tiles do not require a CARTO API key.
+        L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
+            maxZoom: 19,
+            attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
+        }).addTo(map);
+
+        let locationFetchInProgress = false;
+
+        function readCoordinate(row, keys) {
+            for (const key of keys) {
+                const raw = row && row[key];
+                if (raw === null || raw === undefined || raw === '') continue;
+                const value = Number(raw);
+                if (Number.isFinite(value)) return value;
+            }
+            return NaN;
+        }
+
+        async function fetchLocation() {
+            if (locationFetchInProgress) return;
+            locationFetchInProgress = true;
+            const btn = document.querySelector('.btn-refresh');
+            const statusTxt = document.getElementById('lastUpdate');
+            btn.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> Finding...';
+            statusTxt.innerText = "Requesting GPS from device...";
+
+            try {
+                const commandResponse = await fetch(`${API_BASE}/api/send-command`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + (localStorage.getItem('access_token')||'') },
+                    body: JSON.stringify({ device_id: DEVICE_ID, command: 'location' })
+                });
+                if (!commandResponse.ok) {
+                    const errorData = await commandResponse.json().catch(() => ({}));
+                    if (commandResponse.status === 401) throw new Error('Login session expired. Please sign in again.');
+                    if (commandResponse.status === 403) throw new Error('This device is not linked to your account.');
+                    throw new Error(errorData.message || errorData.error || `Location request failed (HTTP ${commandResponse.status}).`);
+                }
+
+                let latest = null;
+                for (let attempt = 0; attempt < 12; attempt++) {
+                    await new Promise(resolve => setTimeout(resolve, 1000));
+                    const res = await fetch(`${API_BASE}/api/get-data/${encodeURIComponent(DEVICE_ID)}/location?t=${Date.now()}`, { cache: 'no-store' });
+                    if (res.status === 401) throw new Error('Login session expired. Please sign in again.');
+                    if (res.status === 403) throw new Error('This device is not linked to your account.');
+                    if (!res.ok) throw new Error(`Location data request failed (HTTP ${res.status}).`);
+                    const data = await res.json();
+                    const rows = Array.isArray(data) ? data : [data];
+                    const validRows = rows.map(row => {
+                        const lat = readCoordinate(row, ['lat', 'latitude']);
+                        const lon = readCoordinate(row, ['lon', 'lng', 'longitude']);
+                        if (!Number.isFinite(lat) || !Number.isFinite(lon) || lat < -90 || lat > 90 || lon < -180 || lon > 180) return null;
+                        return { row, lat, lon };
+                    }).filter(Boolean);
+                    validRows.sort((a, b) => Number(b.row.time || b.row.providerTime || 0) - Number(a.row.time || a.row.providerTime || 0));
+                    if (validRows.length) { latest = validRows[0]; break; }
+                    statusTxt.innerText = "Waiting for GPS fix... (" + (attempt + 1) + "/12)";
+                }
+
+                if (latest) {
+                    updateUI(latest.lat, latest.lon, latest.row.accuracy, latest.row.speed, latest.row.time || latest.row.providerTime);
+                } else {
+                    statusTxt.innerText = "No GPS fix arrived. Check that the child phone is online, Location is on, and background location is allowed, then retry.";
+                }
+            } catch (err) {
+                console.error(err);
+                statusTxt.innerText = err.message || "Could not connect to the location service.";
+            } finally {
+                btn.innerHTML = '<i class="fa-solid fa-rotate"></i> Update';
+                locationFetchInProgress = false;
+            }
+        }
+
+        function updateUI(lat, lon, acc, spd, time) {
+            document.getElementById('lat').innerText = parseFloat(lat).toFixed(5);
+            document.getElementById('lon').innerText = parseFloat(lon).toFixed(5);
+            document.getElementById('acc').innerText = acc ? Math.round(acc) + "m" : "--";
+            document.getElementById('spd').innerText = spd ? Math.round(spd * 3.6) + " km/h" : "0 km/h";
+            document.getElementById('lastUpdate').innerText = "Updated: " + new Date().toLocaleTimeString();
+
+            const pos = [lat, lon];
+            map.flyTo(pos, 16); 
+
+            if (marker) {
+                marker.setLatLng(pos);
+                circle.setLatLng(pos).setRadius(acc || 20);
+            } else {
+                marker = L.marker(pos).addTo(map);
+                circle = L.circle(pos, {radius: acc || 20, color: '#00f3ff'}).addTo(map);
+            }
+        }
+
+        function openGoogleMaps() {
+            const lat = document.getElementById('lat').innerText;
+            const lon = document.getElementById('lon').innerText;
+            
+            if(lat === '--' || lon === '--' || !Number.isFinite(Number(lat)) || !Number.isFinite(Number(lon))) {
+                return alert("Pehle location load hone do!");
+            }
+            
+            // 🔥 FIXED: Sahi URL Format Google Maps ke liye
+            const url = `https://www.google.com/maps?q=${lat},${lon}`;
+            window.open(url, '_blank');
+        }
+
+        window.addEventListener('load', () => {
+            if (DEVICE_ID) {
+                fetchLocation();
+                setInterval(fetchLocation, 30000);
+            } else {
+                alert("ID missing! Dashboard se wapas aao.");
+                window.location.href = 'index.html';
+            }
+        }, { once: true });
+    </script>
+</body>
+</html>

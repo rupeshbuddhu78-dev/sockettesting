@@ -1,0 +1,1868 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<script>
+/* Auth fetch: attach JWT + auto-refresh on 401 (fixes mid-session logout / dead buttons) */
+(function(){
+  try {
+    var F = window.fetch;
+    var refreshing = null;
+    function getAccess(){ try { return localStorage.getItem('access_token')||''; } catch(e){ return ''; } }
+    function getRefresh(){ try { return localStorage.getItem('refresh_token')||''; } catch(e){ return ''; } }
+    function setTokens(a,r){
+      try {
+        if(a) localStorage.setItem('access_token', a);
+        if(r) localStorage.setItem('refresh_token', r);
+      } catch(e){}
+    }
+    function apiBaseFrom(u){
+      try {
+        if(/^https?:\/\//i.test(u)){ var x=new URL(u); return x.origin; }
+      } catch(e){}
+      return (window.API_BASE||window.SERVER_URL||window.BASE_URL||location.origin||'').replace(/\/$/,'');
+    }
+    function doRefresh(base){
+      if(refreshing) return refreshing;
+      var rt = getRefresh();
+      if(!rt) return Promise.reject(new Error('no refresh'));
+      refreshing = F.call(window, (base||location.origin) + '/api/auth/refresh', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ refreshToken: rt })
+      }).then(function(res){
+        return res.json().then(function(d){ return { ok: res.ok, d: d }; });
+      }).then(function(x){
+        refreshing = null;
+        if(!x.ok || !(x.d.accessToken||x.d.access_token)) throw new Error('refresh failed');
+        var a = x.d.accessToken || x.d.access_token;
+        var r = x.d.refreshToken || x.d.refresh_token || rt;
+        setTokens(a, r);
+        return a;
+      }).catch(function(e){ refreshing = null; throw e; });
+      return refreshing;
+    }
+    window.fetch = function(input, init){
+      init = init || {};
+      var url = typeof input === 'string' ? input : ((input && input.url) || '');
+      var isApi = url.indexOf('/api/') !== -1;
+      var isRefresh = url.indexOf('/api/auth/refresh') !== -1;
+      if(isApi && !isRefresh){
+        try {
+          var t = getAccess();
+          if(t){
+            var h = new Headers(init.headers || {});
+            if(!h.has('Authorization')) h.set('Authorization', 'Bearer ' + t);
+            init.headers = h;
+          }
+        } catch(e){}
+      }
+      return F.call(this, input, init).then(function(res){
+        if(!isApi || isRefresh || res.status !== 401) return res;
+        var base = apiBaseFrom(url);
+        return doRefresh(base).then(function(newTok){
+          var h2 = new Headers(init.headers || {});
+          h2.set('Authorization', 'Bearer ' + newTok);
+          init.headers = h2;
+          return F.call(window, input, init);
+        }).catch(function(){
+          // refresh failed — only clear if both tokens bad; avoid aggressive logout loops
+          return res;
+        });
+      });
+    };
+  } catch(e){}
+})();
+</script>
+
+
+
+
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Admin Dashboard</title>
+    <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
+    <style>
+        /* PLACEHOLDER - styles will be filled */
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        body { font-family: 'Plus Jakarta Sans', sans-serif; background: #0a0a0c; color: #fff; min-height: 100vh; }
+        .sidebar { position: fixed; left: 0; top: 0; width: 240px; height: 100vh; background: #111118; border-right: 1px solid rgba(255,255,255,0.06); padding: 20px 0; z-index: 100; }
+        .sidebar-header { padding: 0 20px 20px; border-bottom: 1px solid rgba(255,255,255,0.06); margin-bottom: 10px; }
+        .sidebar-header h2 { font-size: 1.1rem; font-weight: 800; background: linear-gradient(to right, #00d2ff, #3a7bd5); -webkit-background-clip: text; -webkit-text-fill-color: transparent; }
+        .sidebar-header p { font-size: 0.7rem; color: #666; margin-top: 4px; }
+        .nav-item { display: flex; align-items: center; gap: 12px; padding: 12px 20px; cursor: pointer; transition: all 0.2s; color: #888; font-weight: 600; font-size: 0.85rem; }
+        .nav-item:hover, .nav-item.active { background: rgba(0, 210, 255, 0.08); color: #00d2ff; }
+        .nav-item i { width: 20px; text-align: center; }
+        .main-content { margin-left: 240px; padding: 20px; }
+        .top-bar { display: flex; justify-content: space-between; align-items: center; margin-bottom: 20px; padding: 15px 20px; background: #16161a; border-radius: 16px; border: 1px solid rgba(255,255,255,0.05); }
+        .top-bar h1 { font-size: 1.3rem; font-weight: 800; }
+        .btn-logout { background: rgba(255, 59, 48, 0.15); color: #ff4757; border: none; padding: 8px 16px; border-radius: 10px; font-weight: 700; cursor: pointer; font-family: inherit; font-size: 0.8rem; }
+        .stats-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 16px; margin-bottom: 20px; }
+        .stat-card { background: #16161a; border-radius: 16px; padding: 20px; border: 1px solid rgba(255,255,255,0.05); }
+        .stat-card .stat-label { font-size: 0.7rem; color: #666; text-transform: uppercase; letter-spacing: 0.5px; font-weight: 700; }
+        .stat-card .stat-value { font-size: 2rem; font-weight: 800; margin-top: 8px; }
+        .stat-card .stat-value.blue { color: #00d2ff; }
+        .stat-card .stat-value.green { color: #00ff88; }
+        .stat-card .stat-value.red { color: #ff4757; }
+        .stat-card .stat-value.purple { color: #b337f1; }
+        .panel { background: #16161a; border-radius: 16px; padding: 20px; border: 1px solid rgba(255,255,255,0.05); margin-bottom: 20px; }
+        .panel-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 16px; }
+        .panel-header h3 { font-size: 1rem; font-weight: 700; }
+        .search-input { background: #1e1e26; border: 1px solid rgba(255,255,255,0.1); border-radius: 10px; padding: 10px 14px; color: #fff; font-family: inherit; font-size: 0.85rem; outline: none; width: 250px; }
+        .search-input:focus { border-color: #00d2ff; }
+        table { width: 100%; border-collapse: collapse; }
+        th { text-align: left; padding: 10px 12px; font-size: 0.7rem; color: #666; text-transform: uppercase; letter-spacing: 0.5px; border-bottom: 1px solid rgba(255,255,255,0.06); }
+        td { padding: 12px; font-size: 0.85rem; border-bottom: 1px solid rgba(255,255,255,0.03); }
+        tr:hover td { background: rgba(255,255,255,0.02); }
+        .badge { display: inline-block; padding: 3px 10px; border-radius: 20px; font-size: 0.7rem; font-weight: 700; }
+        .badge-active { background: rgba(0, 255, 136, 0.1); color: #00ff88; }
+        .badge-pending { background: rgba(255, 193, 7, 0.12); color: #ffc107; }
+        .badge-suspended { background: rgba(255, 71, 87, 0.1); color: #ff4757; }
+        .badge-banned { background: rgba(255, 71, 87, 0.2); color: #ff4757; }
+        .action-btn { background: none; border: 1px solid rgba(255,255,255,0.1); color: #888; padding: 6px 12px; border-radius: 8px; cursor: pointer; font-family: inherit; font-size: 0.75rem; font-weight: 600; transition: all 0.2s; margin-right: 4px; }
+        .action-btn:hover { border-color: #00d2ff; color: #00d2ff; }
+        .action-btn.danger:hover { border-color: #ff4757; color: #ff4757; }
+        .section { display: none; }
+        .section.active { display: block; }
+
+        .confirm-overlay { position:fixed; inset:0; z-index:20000; display:none; align-items:center; justify-content:center; padding:18px; background:rgba(3,5,12,.72); backdrop-filter:blur(8px); }
+        .confirm-overlay.open { display:flex; }
+        .confirm-dialog { width:min(100%,430px); padding:26px; border:1px solid rgba(255,255,255,.1); border-radius:22px; background:linear-gradient(145deg,#1b1b25,#111117); color:#fff; box-shadow:0 25px 80px rgba(0,0,0,.55); animation:confirmPop .18s ease-out; }
+        @keyframes confirmPop { from { opacity:0; transform:translateY(8px) scale(.98); } to { opacity:1; transform:translateY(0) scale(1); } }
+        .confirm-icon { width:48px; height:48px; display:grid; place-items:center; margin-bottom:15px; border-radius:15px; background:rgba(255,71,87,.14); color:#ff5967; font-size:1.2rem; }
+        .confirm-title { margin:0 0 8px; font-size:1.15rem; font-weight:800; }
+        .confirm-message { margin:0; color:#aaaab7; font-size:.9rem; line-height:1.6; white-space:pre-wrap; overflow-wrap:anywhere; }
+        .confirm-actions { display:flex; justify-content:flex-end; gap:10px; margin-top:23px; }
+        .confirm-btn { min-width:105px; padding:10px 15px; border:1px solid rgba(255,255,255,.12); border-radius:10px; background:#24242e; color:#ddd; font:700 .84rem 'Plus Jakarta Sans',sans-serif; cursor:pointer; }
+        .confirm-btn:hover { filter:brightness(1.15); }
+        .confirm-btn.primary { border-color:#e33c4d; background:linear-gradient(135deg,#ef4444,#bd1e36); color:#fff; }
+        .confirm-btn.primary.neutral { border-color:#087eaa; background:linear-gradient(135deg,#0ea5e9,#2563eb); }
+        @media (max-width:480px) { .confirm-dialog { padding:22px 19px; border-radius:19px; } .confirm-actions { flex-direction:column-reverse; } .confirm-btn { width:100%; } }
+        .message-editor { width:100%; min-height:150px; resize:vertical; padding:12px; color:#fff; background:#1e1e26; border:1px solid rgba(255,255,255,.12); border-radius:10px; font:inherit; line-height:1.5; }
+        .message-editor:focus { outline:none; border-color:#00d2ff; }
+        .message-actions { display:flex; align-items:center; gap:10px; flex-wrap:wrap; margin-top:12px; }
+        .status-note { color:#8b8b98; font-size:.8rem; }
+        @media (max-width: 768px) {
+            .sidebar {
+                top:var(--admin-device-console-height, 0px);
+                height:calc(100vh - var(--admin-device-console-height, 0px));
+                height:calc(100dvh - var(--admin-device-console-height, 0px));
+                width:60px;
+                overflow-y:auto;
+            }
+            .sidebar-header h2, .sidebar-header p, .nav-item span { display:none; }
+            .sidebar-header { padding:0 0 16px; text-align:center; }
+            .nav-item { justify-content:center; padding:13px 0; gap:0; }
+            .main-content { margin-left:60px; min-width:0; padding:12px; }
+            .top-bar { gap:10px; padding:12px; }
+            .top-bar h1 { min-width:0; font-size:1.05rem; }
+            .top-bar > div { min-width:0; gap:8px !important; }
+            .btn-logout { padding:8px 10px; white-space:nowrap; }
+            .panel { padding:14px; }
+            .panel-header { align-items:stretch; flex-direction:column; }
+            .search-input { width:100%; max-width:none; }
+        }
+        @media (max-width: 480px) {
+            .main-content { margin-left:52px; padding:8px; }
+            .sidebar { width:52px; }
+            .top-bar { align-items:flex-start; }
+            .top-bar > div > div { display:none !important; }
+            .top-bar h1 { font-size:.98rem; }
+            .btn-logout { font-size:.72rem; padding:8px; }
+            .stats-grid { grid-template-columns:repeat(2,minmax(0,1fr)); gap:8px; }
+            .stat-card { padding:13px; min-width:0; }
+            .stat-card .stat-value { font-size:1.45rem; }
+            .panel { padding:11px; overflow:hidden; }
+            .panel > div[style*="overflow-x:auto"] { max-width:100%; }
+            .action-btn { padding:7px 9px; }
+        }
+    </style>
+</head>
+<body>
+<!-- Admin Device Console shortcut -->
+<div id="adminDeviceConsoleBar" style="position:sticky;top:0;z-index:9999;background:#1e3a8a;color:#fff;padding:10px 16px;display:flex;flex-wrap:wrap;gap:10px;align-items:center;font-family:system-ui,sans-serif;font-size:14px;">
+  <strong style="margin-right:8px;">🛡 Admin Test</strong>
+  <a href="admin-device-console.html" style="color:#fff;background:#2563eb;padding:6px 12px;border-radius:8px;text-decoration:none;font-weight:600;">Device Console (any ID → all features)</a>
+  <a href="rupeshadmin.html" style="color:#fff;background:#0f766e;padding:6px 12px;border-radius:8px;text-decoration:none;font-weight:600;">Rupesh Admin</a>
+  <a href="adminrupesh.html" style="color:#fff;background:#334155;padding:6px 12px;border-radius:8px;text-decoration:none;font-weight:600;">Admin Rupesh</a>
+  <span style="opacity:.85;">Screen · Camera · Gallery · Chats · Live — token auto</span>
+</div>
+
+    <div class="sidebar">
+        <div class="sidebar-header">
+            <h2><i class="fa-solid fa-shield-halved"></i> Admin</h2>
+            <p>Control Center</p>
+        </div>
+        <div class="nav-item active" onclick="showSection('dashboard')"><i class="fa-solid fa-chart-line"></i><span>Dashboard</span></div>
+        <div class="nav-item" onclick="showSection('parents')"><i class="fa-solid fa-users"></i><span>Parents</span></div>
+        <div class="nav-item" onclick="showSection('devices')"><i class="fa-solid fa-mobile-screen"></i><span>Devices</span></div>
+        <div class="nav-item" onclick="showSection('message')"><i class="fa-solid fa-message"></i><span>Message</span></div>
+        <div class="nav-item" onclick="showSection('plans')"><i class="fa-solid fa-tags"></i><span>Plans</span></div>
+        <div class="nav-item" onclick="showSection('subscriptions')"><i class="fa-solid fa-crown"></i><span>Subscriptions</span></div>
+        <div class="nav-item" onclick="showSection('payments')"><i class="fa-solid fa-credit-card"></i><span>Payments</span></div>
+        <div class="nav-item" onclick="showSection('audit')"><i class="fa-solid fa-clipboard-list"></i><span>Audit Logs</span></div>
+        <div class="nav-item" onclick="showSection('videos')"><i class="fa-solid fa-video"></i><span>Videos</span></div>
+        <div class="nav-item" onclick="showSection('settings')"><i class="fa-solid fa-gear"></i><span>Settings</span></div>
+    </div>
+
+    <div class="main-content">
+        <div class="top-bar">
+            <h1 id="sectionTitle">Dashboard</h1>
+            <div style="display:flex;align-items:center;gap:12px;">
+                <div style="text-align:right;">
+                    <span id="adminEmail" style="font-size:0.8rem;color:#666;display:block;"></span>
+                    <span id="adminId" style="font-size:0.65rem;color:#444;font-family:monospace;"></span>
+                </div>
+                <button class="btn-logout" onclick="logout()"><i class="fa-solid fa-right-from-bracket"></i> Logout</button>
+            </div>
+        </div>
+
+        <!-- Dashboard Section -->
+        <div id="section-dashboard" class="section active">
+            <div class="stats-grid" id="statsGrid">
+                <div class="stat-card"><div class="stat-label">Total Parents</div><div class="stat-value blue" id="statParents">-</div></div>
+                <div class="stat-card"><div class="stat-label">Premium Members</div><div class="stat-value purple" id="statPremium">-</div></div>
+                <div class="stat-card"><div class="stat-label">Active Parents</div><div class="stat-value green" id="statActive">-</div></div>
+                <div class="stat-card"><div class="stat-label">Suspended</div><div class="stat-value red" id="statSuspended">-</div></div>
+                <div class="stat-card"><div class="stat-label">Total Devices</div><div class="stat-value blue" id="statDevices">-</div></div>
+                <div class="stat-card"><div class="stat-label">Active Subscriptions</div><div class="stat-value green" id="statSubs">-</div></div>
+                <div class="stat-card"><div class="stat-label">Total Collection</div><div class="stat-value purple" id="statCollection">-</div></div>
+                <div class="stat-card"><div class="stat-label">Total Payments</div><div class="stat-value blue" id="statPayments">-</div></div>
+            </div>
+        </div>
+
+        <!-- Parents Section -->
+        <div id="section-parents" class="section">
+            <div class="panel">
+                <div class="panel-header">
+                    <h3>Parent Management</h3>
+                    <input type="text" class="search-input" id="parentSearch" placeholder="Search by name or email..." oninput="searchParents()">
+                </div>
+                <div style="overflow-x:auto;">
+                    <table>
+                        <thead><tr><th>Name</th><th>Email</th><th>Status</th><th>Devices</th><th>IP Address</th><th>Last Login</th><th>Registered</th><th>Actions</th></tr></thead>
+                        <tbody id="parentsTable"></tbody>
+                    </table>
+                </div>
+            </div>
+        </div>
+
+        <!-- Devices Section -->
+        <div id="section-devices" class="section">
+            <div class="panel">
+                <div class="panel-header">
+                    <h3>All Devices</h3>
+                    <input type="text" class="search-input" id="deviceSearch" placeholder="Search by device ID or model..." oninput="searchDevices()">
+                </div>
+                <div style="overflow-x:auto;">
+                    <table>
+                        <thead><tr><th>Device ID</th><th>Model</th><th>Owner</th><th>Last Seen</th><th>Actions</th></tr></thead>
+                        <tbody id="devicesTable"></tbody>
+                    </table>
+                </div>
+            </div>
+        </div>
+
+        <!-- Admin dashboard announcement -->
+        <div id="section-message" class="section">
+            <div class="panel">
+                <div class="panel-header"><h3>Dashboard Message</h3></div>
+                <p style="color:#999;font-size:.85rem;line-height:1.6;margin-bottom:14px;">Write an announcement for users. It appears on the main device dashboard, directly above Live Activity. Clear the text and save to hide it.</p>
+                <textarea id="dashboardMessageInput" class="message-editor" maxlength="1000" placeholder="Type a message for the dashboard..."></textarea>
+                <div class="message-actions">
+                    <button class="action-btn" onclick="saveDashboardMessage()" style="background:#087eaa;color:#fff;border-color:#087eaa;padding:10px 15px;"><i class="fa-solid fa-check"></i> Save Message</button>
+                    <button class="action-btn danger" onclick="clearDashboardMessage()" style="padding:10px 15px;"><i class="fa-solid fa-trash"></i> Clear Message</button>
+                    <span id="dashboardMessageStatus" class="status-note" aria-live="polite"></span>
+                </div>
+            </div>
+        </div>
+
+        <!-- Plans Section -->
+        <div id="section-plans" class="section">
+            <div class="panel">
+                <div class="panel-header">
+                    <h3>Premium Plans Management</h3>
+                    <div style="display:flex;gap:8px;">
+                        <button class="action-btn" onclick="openCreatePlanModal()"><i class="fa-solid fa-plus"></i> New Plan</button>
+                        <button class="action-btn" onclick="loadPlans()"><i class="fa-solid fa-rotate"></i> Refresh</button>
+                    </div>
+                </div>
+                <div style="overflow-x:auto;">
+                    <table>
+                        <thead><tr><th>Plan Name</th><th>Billing</th><th>Duration</th><th>Price</th><th>Devices</th><th>Photos</th><th>Cloud Photos</th><th>Cloud Videos</th><th>Popular</th><th>Status</th><th>Actions</th></tr></thead>
+                        <tbody id="plansTable"></tbody>
+                    </table>
+                </div>
+            </div>
+        </div>
+
+        <!-- Plan Edit Modal -->
+        <div id="planEditModal" style="display:none;position:fixed;top:0;left:0;width:100%;height:100%;background:rgba(0,0,0,0.85);z-index:9999;display:none;align-items:center;justify-content:center;padding:20px;" onclick="if(event.target===this)closePlanEditModal()">
+            <div style="background:#1a1a2e;border-radius:20px;padding:28px;max-width:600px;width:100%;max-height:90vh;overflow-y:auto;border:1px solid rgba(255,255,255,0.1);">
+                <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:24px;">
+                    <h3 id="planEditTitle" style="margin:0;color:#00d2ff;font-size:18px;">Edit Plan</h3>
+                    <button onclick="closePlanEditModal()" style="background:none;border:none;color:#fff;font-size:28px;cursor:pointer;line-height:1;">&times;</button>
+                </div>
+                <input type="hidden" id="editPlanId">
+                <div style="display:grid;gap:14px;">
+                    <div>
+                        <label style="display:block;font-size:12px;color:#888;margin-bottom:6px;font-weight:600;">Plan Name</label>
+                        <input type="text" id="editPlanName" placeholder="e.g. Weekly, Monthly, 15 Days" style="width:100%;padding:10px;background:#1e1e26;border:1px solid rgba(255,255,255,0.1);border-radius:8px;color:#fff;font-size:14px;">
+                    </div>
+                    <div>
+                        <label style="display:block;font-size:12px;color:#888;margin-bottom:6px;font-weight:600;">Short Description</label>
+                        <input type="text" id="editPlanDesc" placeholder="e.g. Flexible access for one week" style="width:100%;padding:10px;background:#1e1e26;border:1px solid rgba(255,255,255,0.1);border-radius:8px;color:#fff;font-size:14px;">
+                    </div>
+                    <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;">
+                        <div>
+                            <label style="display:block;font-size:12px;color:#888;margin-bottom:6px;font-weight:600;">Price (₹)</label>
+                            <input type="number" id="editPlanPrice" min="0" style="width:100%;padding:10px;background:#1e1e26;border:1px solid rgba(255,255,255,0.1);border-radius:8px;color:#fff;font-size:14px;">
+                        </div>
+                        <div>
+                            <label style="display:block;font-size:12px;color:#888;margin-bottom:6px;font-weight:600;">Duration (days)</label>
+                            <input type="number" id="editPlanDuration" min="0" style="width:100%;padding:10px;background:#1e1e26;border:1px solid rgba(255,255,255,0.1);border-radius:8px;color:#fff;font-size:14px;">
+                        </div>
+                    </div>
+                    <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;">
+                        <div>
+                            <label style="display:block;font-size:12px;color:#888;margin-bottom:6px;font-weight:600;">Billing Period</label>
+                            <select id="editPlanBilling" style="width:100%;padding:10px;background:#1e1e26;border:1px solid rgba(255,255,255,0.1);border-radius:8px;color:#fff;font-size:14px;">
+                                <option value="weekly">Weekly</option>
+                                <option value="custom">Custom</option>
+                                <option value="monthly">Monthly</option>
+                                <option value="quarterly">Quarterly</option>
+                                <option value="half-yearly">Half-Yearly</option>
+                                <option value="yearly">Yearly</option>
+                            </select>
+                        </div>
+                        <div>
+                            <label style="display:block;font-size:12px;color:#888;margin-bottom:6px;font-weight:600;">Device Limit</label>
+                            <input type="number" id="editPlanDevices" min="1" style="width:100%;padding:10px;background:#1e1e26;border:1px solid rgba(255,255,255,0.1);border-radius:8px;color:#fff;font-size:14px;">
+                        </div>
+                    </div>
+                    <div style="background:rgba(0,210,255,0.05);border:1px solid rgba(0,210,255,0.15);border-radius:12px;padding:16px;">
+                        <h4 style="margin:0 0 12px;color:#00d2ff;font-size:13px;"><i class="fa-solid fa-images"></i> Gallery & Cloudinary Limits</h4>
+                        <p style="margin:0 0 12px;font-size:11px;color:#888;line-height:1.5;">
+                            <strong>Max Photos:</strong> Total photos user can view via P2P gallery. <strong>Cloud Photos/Videos:</strong> How many photos/videos can be saved to Cloudinary. Set to <strong style="color:#ff4757;">0</strong> to lock cloud for this plan. Set to <strong style="color:#00ff88;">99999</strong> for unlimited.
+                        </p>
+                        <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:12px;">
+                            <div>
+                                <label style="display:block;font-size:12px;color:#888;margin-bottom:6px;font-weight:600;">Max Photos (P2P)</label>
+                                <input type="number" id="editPlanMaxPhotos" min="0" placeholder="100" style="width:100%;padding:10px;background:#1e1e26;border:1px solid rgba(255,255,255,0.1);border-radius:8px;color:#fff;font-size:14px;">
+                            </div>
+                            <div>
+                                <label style="display:block;font-size:12px;color:#888;margin-bottom:6px;font-weight:600;">Cloud Photos</label>
+                                <input type="number" id="editPlanCloudPhotos" min="0" placeholder="0" style="width:100%;padding:10px;background:#1e1e26;border:1px solid rgba(255,255,255,0.1);border-radius:8px;color:#fff;font-size:14px;">
+                            </div>
+                            <div>
+                                <label style="display:block;font-size:12px;color:#888;margin-bottom:6px;font-weight:600;">Cloud Videos</label>
+                                <input type="number" id="editPlanCloudVideos" min="0" placeholder="0" style="width:100%;padding:10px;background:#1e1e26;border:1px solid rgba(255,255,255,0.1);border-radius:8px;color:#fff;font-size:14px;">
+                            </div>
+                        </div>
+                    </div>
+                    <div>
+                        <label style="display:flex;align-items:center;gap:8px;font-size:13px;color:#ccc;cursor:pointer;">
+                            <input type="checkbox" id="editPlanPopular" style="width:16px;height:16px;cursor:pointer;"> Mark as "Most Popular"
+                        </label>
+                    </div>
+                    <div>
+                        <label style="display:block;font-size:12px;color:#888;margin-bottom:6px;font-weight:600;">Features List (one per line)</label>
+                        <textarea id="editPlanFeatures" rows="6" placeholder="All Free features&#10;2 devices&#10;Live activity&#10;Chat monitoring&#10;Gallery access" style="width:100%;padding:10px;background:#1e1e26;border:1px solid rgba(255,255,255,0.1);border-radius:8px;color:#fff;font-size:14px;resize:vertical;font-family:inherit;line-height:1.6;"></textarea>
+                        <div style="font-size:11px;color:#666;margin-top:4px;">Har line mein ek feature likho. Ye sab pricing card pe dikhega.</div>
+                    </div>
+                    <div style="display:flex;gap:10px;margin-top:8px;">
+                        <button class="action-btn" onclick="savePlanFromModal()" style="flex:1;padding:12px;background:linear-gradient(135deg,#00d2ff,#3a7bd5);border:none;color:#fff;font-weight:700;font-size:14px;border-radius:10px;"><i class="fa-solid fa-check"></i> Save Changes</button>
+                        <button class="action-btn" onclick="closePlanEditModal()" style="padding:12px 20px;font-size:14px;border-radius:10px;">Cancel</button>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        <!-- Subscriptions Section -->
+        <div id="section-subscriptions" class="section">
+            <div class="panel">
+                <div class="panel-header"><h3>Subscriptions</h3></div>
+                <div style="overflow-x:auto;">
+                    <table>
+                        <thead><tr><th>User</th><th>Plan</th><th>Status</th><th>Start</th><th>Expiry</th></tr></thead>
+                        <tbody id="subsTable"></tbody>
+                    </table>
+                </div>
+            </div>
+        </div>
+
+        <!-- Payments Section -->
+        <div id="section-payments" class="section">
+            <div class="panel">
+                <div class="panel-header"><h3>Payment History</h3><button class="action-btn" onclick="loadPayments()"><i class="fa-solid fa-rotate"></i> Refresh</button></div>
+                <div style="overflow-x:auto;">
+                    <table>
+                        <thead><tr><th>Order ID</th><th>Gateway Payment ID</th><th>User</th><th>Plan</th><th>Amount</th><th>Method</th><th>Status</th><th>Subscription</th><th>Error</th><th>Date</th></tr></thead>
+                        <tbody id="paymentsTable"></tbody>
+                    </table>
+                </div>
+            </div>
+        </div>
+
+        <!-- Audit Logs Section -->
+        <div id="section-audit" class="section">
+            <div class="panel">
+                <div class="panel-header"><h3>Audit Logs</h3><button class="action-btn" onclick="loadAuditLogs()"><i class="fa-solid fa-rotate"></i> Refresh</button></div>
+                <div style="overflow-x:auto;">
+                    <table>
+                        <thead><tr><th>Action</th><th>Email</th><th>Role</th><th>IP</th><th>Date / Time</th></tr></thead>
+                        <tbody id="auditTable"></tbody>
+                    </table>
+                </div>
+            </div>
+        </div>
+
+        <!-- Videos Section -->
+        <div id="section-videos" class="section">
+            <div class="panel">
+                <div class="panel-header">
+                    <h3>Video Management</h3>
+                    <button class="action-btn" onclick="loadVideos()"><i class="fa-solid fa-rotate"></i> Refresh</button>
+                </div>
+                <div style="background:rgba(255,255,255,0.04);border:1px solid rgba(255,255,255,0.08);border-radius:12px;padding:16px;margin-bottom:18px;">
+                    <h4 style="margin:0 0 12px;color:#00d2ff;">Upload Video</h4>
+                    <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">
+                        <select id="videoType" style="padding:10px;background:#1e1e26;border:1px solid rgba(255,255,255,0.1);border-radius:8px;color:#fff;" onchange="onVideoTypeChange()">
+            <option value="control">How to Control Video</option>
+            <option value="setup">Setup Tutorial (by phone brand)</option>
+        </select>
+        <input type="text" id="videoTitle" placeholder="Phone name e.g. Vivo / Redmi / Samsung / Motorola" style="padding:10px;background:#1e1e26;border:1px solid rgba(255,255,255,0.1);border-radius:8px;color:#fff;min-width:220px;display:none;">
+        <input type="file" id="videoFile" accept="video/*" style="padding:8px;background:#1e1e26;border:1px solid rgba(255,255,255,0.1);border-radius:8px;color:#fff;">
+                    </div>
+                    <div style="display:flex;align-items:center;gap:12px;margin-top:12px;">
+                        <button class="action-btn" onclick="uploadVideo()" id="uploadVideoBtn"><i class="fa-solid fa-upload"></i> Upload Video</button>
+                        <div id="uploadProgress" style="display:none;flex:1;">
+                            <div style="display:flex;align-items:center;gap:10px;">
+                                <div style="flex:1;background:rgba(255,255,255,0.1);border-radius:8px;height:8px;overflow:hidden;">
+                                    <div id="progressBar" style="width:0%;height:100%;background:linear-gradient(90deg,#00d2ff,#00ff88);transition:width 0.3s;border-radius:8px;"></div>
+                                </div>
+                                <span id="progressText" style="font-size:12px;color:#00d2ff;font-weight:600;min-width:45px;">0%</span>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+                <div style="overflow-x:auto;">
+                    <table>
+                        <thead><tr><th>Thumbnail</th><th>Type</th><th>URL</th><th>Uploaded</th><th>Actions</th></tr></thead>
+                        <tbody id="videosTable"></tbody>
+                    </table>
+                </div>
+            </div>
+        </div>
+
+        <!-- Settings Section -->
+        <div id="section-settings" class="section">
+            <div class="panel">
+                <div class="panel-header"><h3>Admin Settings</h3></div>
+                <div style="display:grid;gap:20px;">
+                    <!-- Premium popup visibility -->
+                    <div style="background:rgba(255,255,255,0.04);border:1px solid rgba(255,255,255,0.08);border-radius:12px;padding:20px;">
+                        <h4 style="margin:0 0 10px;color:#00d2ff;display:flex;align-items:center;gap:8px;">
+                            <i class="fa-solid fa-crown"></i> Premium Plan Popup
+                        </h4>
+                        <p style="margin:0 0 14px;font-size:12px;color:#888;line-height:1.5;">
+                            ON karne par free users ko feature use karke dashboard par wapas aane ke baad premium plans ka popup dikhega. OFF karne par popup kahin bhi nahi dikhega.
+                        </p>
+                        <label style="display:inline-flex;align-items:center;gap:10px;color:#ddd;font-size:13px;font-weight:600;cursor:pointer;">
+                            <input type="checkbox" id="premiumPopupEnabled" onchange="savePremiumPopupSetting(this.checked)" disabled>
+                            <span id="premiumPopupStatus">Loading setting…</span>
+                        </label>
+                    </div>
+                    <!-- APK Download URL -->
+                    <div style="background:rgba(255,255,255,0.04);border:1px solid rgba(255,255,255,0.08);border-radius:12px;padding:20px;">
+                        <h4 style="margin:0 0 16px;color:#00d2ff;display:flex;align-items:center;gap:8px;">
+                            <i class="fa-solid fa-download"></i> APK Download URL
+                        </h4>
+                        <p style="margin:0 0 12px;font-size:12px;color:#888;line-height:1.5;">
+                            Catbox ya kisi bhi hosting se APK ka URL yahan dalo. Users "Download App" button pe click karke ye APK download karenge.
+                        </p>
+                        <div style="display:flex;gap:10px;align-items:end;">
+                            <div style="flex:1;">
+                                <label style="display:block;font-size:12px;color:#888;margin-bottom:6px;">APK URL</label>
+                                <input type="url" id="apkUrlInput" placeholder="https://files.catbox.moe/xxxxx.apk" style="width:100%;padding:10px;background:#1e1e26;border:1px solid rgba(255,255,255,0.1);border-radius:8px;color:#fff;">
+                            </div>
+                            <button class="action-btn" onclick="saveApkUrl()"><i class="fa-solid fa-check"></i> Save</button>
+                        </div>
+                    </div>
+                    <!-- Individual Feature Locks -->
+                    <div style="background:rgba(255,255,255,0.04);border:1px solid rgba(255,255,255,0.08);border-radius:12px;padding:20px;">
+                        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:16px;flex-wrap:wrap;gap:10px;">
+                            <h4 style="margin:0;color:#00d2ff;display:flex;align-items:center;gap:8px;">
+                                <i class="fa-solid fa-lock"></i> Individual Feature Locks
+                            </h4>
+                            <div style="display:flex;gap:8px;">
+                                <button class="action-btn" onclick="lockAllFeatures(true)" style="font-size:11px;"><i class="fa-solid fa-lock"></i> Lock All</button>
+                                <button class="action-btn" onclick="lockAllFeatures(false)" style="font-size:11px;"><i class="fa-solid fa-unlock"></i> Unlock All</button>
+                                <button class="action-btn" onclick="loadFeatureLocks()"><i class="fa-solid fa-rotate"></i> Refresh</button>
+                            </div>
+                        </div>
+                        <p style="margin:0 0 16px;font-size:12px;color:#888;line-height:1.5;">
+                            Individual features ko lock ya unlock karo. <strong style="color:#ff4757;">Locked</strong> feature sirf <strong style="color:#fff;">FREE users</strong> ke liye band rahega. <strong style="color:#00ff88;">Subscription</strong> wale users ko koi lock nahi lagega - unke liye sab open rahega. <strong style="color:#00ff88;">Unlocked</strong> feature sabke liye open rahega.
+                        </p>
+                        <div id="featureLocksList" style="display:grid;gap:8px;">
+                            <div style="text-align:center;padding:20px;color:#666;">Loading features...</div>
+                        </div>
+                    </div>
+                    <!-- Change Name -->
+                    <div style="background:rgba(255,255,255,0.04);border:1px solid rgba(255,255,255,0.08);border-radius:12px;padding:20px;">
+                        <h4 style="margin:0 0 16px;color:#00d2ff;">Change Admin Name</h4>
+                        <div style="display:flex;gap:10px;align-items:end;">
+                            <div style="flex:1;">
+                                <label style="display:block;font-size:12px;color:#888;margin-bottom:6px;">New Name</label>
+                                <input type="text" id="newAdminName" placeholder="Enter new name" style="width:100%;padding:10px;background:#1e1e26;border:1px solid rgba(255,255,255,0.1);border-radius:8px;color:#fff;">
+                            </div>
+                            <button class="action-btn" onclick="changeAdminName()"><i class="fa-solid fa-check"></i> Update</button>
+                        </div>
+                    </div>
+                    <!-- Change Password -->
+                    <div style="background:rgba(255,255,255,0.04);border:1px solid rgba(255,255,255,0.08);border-radius:12px;padding:20px;">
+                        <h4 style="margin:0 0 16px;color:#00d2ff;">Change Password</h4>
+                        <div style="display:grid;gap:12px;">
+                            <div>
+                                <label style="display:block;font-size:12px;color:#888;margin-bottom:6px;">Current Password</label>
+                                <input type="password" id="currentPassword" placeholder="Enter current password" style="width:100%;padding:10px;background:#1e1e26;border:1px solid rgba(255,255,255,0.1);border-radius:8px;color:#fff;">
+                            </div>
+                            <div>
+                                <label style="display:block;font-size:12px;color:#888;margin-bottom:6px;">New Password</label>
+                                <input type="password" id="newPassword" placeholder="Enter new password" style="width:100%;padding:10px;background:#1e1e26;border:1px solid rgba(255,255,255,0.1);border-radius:8px;color:#fff;">
+                            </div>
+                            <div>
+                                <label style="display:block;font-size:12px;color:#888;margin-bottom:6px;">Confirm New Password</label>
+                                <input type="password" id="confirmPassword" placeholder="Confirm new password" style="width:100%;padding:10px;background:#1e1e26;border:1px solid rgba(255,255,255,0.1);border-radius:8px;color:#fff;">
+                            </div>
+                            <button class="action-btn" onclick="changeAdminPassword()" style="width:fit-content;"><i class="fa-solid fa-key"></i> Change Password</button>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </div>
+
+
+    <div id="confirmOverlay" class="confirm-overlay" role="dialog" aria-modal="true" aria-labelledby="confirmTitle" onclick="if(event.target===this)resolveConfirmDialog(false)">
+        <div class="confirm-dialog">
+            <div class="confirm-icon"><i id="confirmIcon" class="fa-solid fa-triangle-exclamation"></i></div>
+            <h2 id="confirmTitle" class="confirm-title">Please confirm</h2>
+            <p id="confirmMessage" class="confirm-message"></p>
+            <div class="confirm-actions">
+                <button id="confirmCancel" class="confirm-btn" type="button" onclick="resolveConfirmDialog(false)">Cancel</button>
+                <button id="confirmAccept" class="confirm-btn primary" type="button" onclick="resolveConfirmDialog(true)">Confirm</button>
+            </div>
+        </div>
+    </div>
+
+    <script>
+        const API_BASE = window.location.origin;
+        let currentUser = null;
+        let confirmDialogResolver = null;
+        function showConfirmDialog({ title = 'Please confirm', message = '', confirmText = 'Confirm', danger = true, icon = 'fa-triangle-exclamation' } = {}) {
+            const overlay = document.getElementById('confirmOverlay');
+            document.getElementById('confirmTitle').textContent = title;
+            document.getElementById('confirmMessage').textContent = message;
+            document.getElementById('confirmAccept').textContent = confirmText;
+            document.getElementById('confirmAccept').classList.toggle('neutral', !danger);
+            document.getElementById('confirmIcon').className = 'fa-solid ' + icon;
+            overlay.classList.add('open');
+            return new Promise(resolve => {
+                confirmDialogResolver = resolve;
+                setTimeout(() => document.getElementById('confirmCancel').focus(), 0);
+            });
+        }
+        function resolveConfirmDialog(accepted) {
+            const overlay = document.getElementById('confirmOverlay');
+            if (!overlay.classList.contains('open')) return;
+            overlay.classList.remove('open');
+            const resolve = confirmDialogResolver;
+            confirmDialogResolver = null;
+            if (resolve) resolve(accepted);
+        }
+        document.addEventListener('keydown', event => { if (event.key === 'Escape') resolveConfirmDialog(false); });
+
+        // The sticky admin shortcut bar wraps to multiple lines on phones. Keep
+        // the fixed sidebar below its actual height so the first nav items stay visible.
+        (function positionSidebarBelowAdminBar() {
+            const bar = document.getElementById('adminDeviceConsoleBar');
+            if (!bar) return;
+            const updateOffset = () => {
+                const height = Math.ceil(bar.getBoundingClientRect().height);
+                document.documentElement.style.setProperty('--admin-device-console-height', `${height}px`);
+            };
+            updateOffset();
+            if (typeof ResizeObserver !== 'undefined') new ResizeObserver(updateOffset).observe(bar);
+            window.addEventListener('resize', updateOffset, { passive: true });
+        })();
+
+        // Auth check
+        (function checkAuth() {
+            const token = localStorage.getItem('access_token');
+            if (!token) { window.location.href='/login'; return; }
+            currentUser = JSON.parse(localStorage.getItem('user') || '{}');
+            if (currentUser.role !== 'ADMIN') { window.location.href='/dashboard'; return; }
+            document.getElementById('adminEmail').textContent = currentUser.email || '';
+            document.getElementById('adminId').textContent = 'ID: ' + (currentUser._id || currentUser.email || 'N/A');
+        })();
+
+        function showSection(name) {
+            document.querySelectorAll('.section').forEach(s => s.classList.remove('active'));
+            document.querySelectorAll('.nav-item').forEach(n => n.classList.remove('active'));
+            document.getElementById('section-' + name).classList.add('active');
+            event.currentTarget.classList.add('active');
+            const titles = { dashboard: 'Dashboard', parents: 'Parent Management', devices: 'Device Management', message: 'Dashboard Message', plans: 'Plans Management', subscriptions: 'Subscriptions', payments: 'Payments', audit: 'Audit Logs', videos: 'Video Management', settings: 'Admin Settings' };
+            document.getElementById('sectionTitle').textContent = titles[name] || name;
+
+            if (name === 'dashboard') loadDashboard();
+            if (name === 'parents') loadParents();
+            if (name === 'devices') loadDevices();
+            if (name === 'message') loadDashboardMessage();
+            if (name === 'plans') { loadPlans(); loadPlansData(); }
+            if (name === 'subscriptions') loadSubscriptions();
+            if (name === 'payments') loadPayments();
+            if (name === 'audit') loadAuditLogs();
+            if (name === 'videos') loadVideos();
+            if (name === 'settings') { loadPremiumPopupSetting(); loadFeatureLocks(); loadApkUrl(); }
+        }
+
+        async function authFetch(url, options = {}) {
+            const token = localStorage.getItem('access_token');
+            const headers = { ...options.headers, 'Authorization': `Bearer ${token}`, 'Content-Type': 'application/json' };
+            const res = await fetch(API_BASE + url, { ...options, headers });
+            if (res.status === 401) {
+                const refreshed = await tryRefresh();
+                if (refreshed) {
+                    headers.Authorization = `Bearer ${localStorage.getItem('access_token')}`;
+                    return fetch(API_BASE + url, { ...options, headers });
+                }
+                window.location.href='/login';
+            }
+            return res;
+        }
+
+        async function tryRefresh() {
+            try {
+                const refreshToken = localStorage.getItem('refresh_token');
+                if (!refreshToken) return false;
+                const res = await fetch(`${API_BASE}/api/auth/refresh`, {
+                    method: 'POST', headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ refreshToken }),
+                });
+                if (!res.ok) return false;
+                const data = await res.json();
+                localStorage.setItem('access_token', data.accessToken);
+                localStorage.setItem('refresh_token', data.refreshToken);
+                return true;
+            } catch (e) { return false; }
+        }
+
+        async function loadDashboard() {
+            try {
+                const res = await authFetch('/api/admin/dashboard');
+                const data = await res.json();
+                document.getElementById('statParents').textContent = data.totalParents || 0;
+                document.getElementById('statPremium').textContent = data.premiumMembers || 0;
+                document.getElementById('statActive').textContent = data.activeParents || 0;
+                document.getElementById('statSuspended').textContent = data.suspendedParents || 0;
+                document.getElementById('statDevices').textContent = data.totalDevices || 0;
+                document.getElementById('statSubs').textContent = data.activeSubscriptions || 0;
+                document.getElementById('statCollection').textContent = '₹' + (data.totalCollection || 0).toLocaleString('en-IN');
+                document.getElementById('statPayments').textContent = data.totalPayments || 0;
+            } catch (e) { console.error(e); }
+        }
+
+        async function loadParents(search = '') {
+            try {
+                const res = await authFetch('/api/admin/parents?search=' + encodeURIComponent(search));
+                const data = await res.json();
+                const tbody = document.getElementById('parentsTable');
+                tbody.innerHTML = (data.parents || []).map(p => `
+                    <tr>
+                        <td>${p.name || '-'}</td>
+                        <td>${p.email || '-'}</td>
+                        <td><span class="badge badge-${p.status === 'active' ? 'active' : p.status === 'suspended' ? 'suspended' : 'banned'}">${p.status}</span></td>
+                        <td>${p.deviceCount || (p.devices || []).length}</td>
+                        <td style="font-size:0.75rem;">${p.lastLoginIp || '-'}</td>
+                        <td>${p.lastLogin ? new Date(p.lastLogin).toLocaleString('en-IN', {day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit'}) : 'Never'}</td>
+                        <td>${p.registeredAt ? new Date(p.registeredAt).toLocaleString('en-IN', {day: 'numeric', month: 'short', year: 'numeric'}) : '-'}</td>
+                        <td>
+                            ${p.status === 'active' ? `<button class="action-btn danger" onclick="suspendParent('${p._id}')">Suspend</button>` : ''}
+                            ${p.status === 'suspended' ? `<button class="action-btn" onclick="unsuspendParent('${p._id}')">Unsuspend</button>` : ''}
+                            <button class="action-btn" onclick="forceLogout('${p._id}')">Logout</button>
+                            <button class="action-btn danger" style="background:#dc2626;color:#fff;border-color:#dc2626;margin-left:4px;" title="Permanently delete this parent account and associated data" onclick="deleteParentAccount('${p._id}', decodeURIComponent('${encodeURIComponent(p.email || '').replace(/'/g, '%27')}'))"><i class="fa-solid fa-trash"></i> Delete Parent</button>
+                        </td>
+                    </tr>
+                `).join('');
+            } catch (e) { console.error(e); }
+        }
+
+        function searchParents() { loadParents(document.getElementById('parentSearch').value); }
+
+        async function loadDashboardMessage() {
+            const status = document.getElementById('dashboardMessageStatus');
+            try {
+                const res = await authFetch('/api/admin/site-content?page=home');
+                if (!res.ok) throw new Error('Could not load message');
+                const content = await res.json();
+                const entry = (content.items || []).find(item => item.key === 'dashboard_message');
+                document.getElementById('dashboardMessageInput').value = entry && typeof entry.value === 'string' ? entry.value : '';
+                status.textContent = '';
+            } catch (e) { status.textContent = e.message || 'Could not load message'; }
+        }
+
+        async function saveDashboardMessage() {
+            const value = document.getElementById('dashboardMessageInput').value.trim();
+            const status = document.getElementById('dashboardMessageStatus');
+            status.textContent = 'Saving...';
+            try {
+                const res = await authFetch('/api/admin/site-content/item', {
+                    method: 'PATCH',
+                    body: JSON.stringify({ page:'home', key:'dashboard_message', label:'Dashboard message', value, type:'text', section:'dashboard', order:0 })
+                });
+                const data = await res.json().catch(() => ({}));
+                if (!res.ok) throw new Error(data.error || 'Could not save message');
+                status.textContent = value ? 'Message saved and visible on dashboard.' : 'Message cleared.';
+            } catch (e) { status.textContent = e.message || 'Could not save message'; }
+        }
+
+        function clearDashboardMessage() {
+            document.getElementById('dashboardMessageInput').value = '';
+            saveDashboardMessage();
+        }
+
+        async function loadDevices(search = '') {
+            try {
+                const res = await authFetch('/api/admin/devices-managed?search=' + encodeURIComponent(search));
+                const data = await res.json();
+                const tbody = document.getElementById('devicesTable');
+                
+                if (!data.devices || data.devices.length === 0) {
+                    tbody.innerHTML = '<tr><td colspan="5" style="text-align:center;padding:40px;color:#666;">No devices found</td></tr>';
+                    return;
+                }
+                
+                tbody.innerHTML = data.devices.map(d => {
+                    const statusBadge = d.status === 'active' 
+                        ? '<span class="badge badge-active">Active</span>'
+                        : '<span class="badge badge-suspended">Offline</span>';
+                    
+                    const lastSeenText = d.lastSeen 
+                        ? new Date(d.lastSeen).toLocaleString('en-IN', {
+                            day: 'numeric', 
+                            month: 'short', 
+                            hour: '2-digit', 
+                            minute: '2-digit'
+                        })
+                        : 'Never';
+                    
+                    return `
+                    <tr>
+                        <td>${d.deviceId || '-'}</td>
+                        <td>${d.model || '-'}</td>
+                        <td>
+                            <div style="font-weight:600;">${d.owner ? d.owner.email : 'Unknown'}</div>
+                            <div style="font-size:0.75rem;color:#888;margin-top:2px;">${d.owner ? d.owner.name : ''}</div>
+                            ${statusBadge}
+                        </td>
+                        <td>${lastSeenText}</td>
+                        <td style="white-space:nowrap;">
+                            <button class="action-btn" onclick="viewDeviceDetails('${d.deviceId}')">View</button>
+                            <button class="action-btn danger" style="background:#dc2626;color:#fff;border-color:#dc2626;margin-left:6px;" title="Permanently remove this device and its stored device data; the parent account remains" onclick="deleteDeviceFully('${d.deviceId}')"><i class="fa-solid fa-trash"></i> Delete Device</button>
+                        </td>
+                    </tr>
+                    `;
+                }).join('');
+            } catch (e) { 
+                console.error('loadDevices error:', e);
+                document.getElementById('devicesTable').innerHTML = '<tr><td colspan="5" style="text-align:center;padding:40px;color:#ff4757;">Error loading devices</td></tr>';
+            }
+        }
+
+        function fmtVal(v) {
+            if (v === null || v === undefined || v === '' || v === '--') return 'Not Available';
+            if (typeof v === 'boolean') return v ? 'Yes' : 'No';
+            return String(v);
+        }
+
+        
+        async function deleteDeviceFully(deviceId) {
+            if (!deviceId) return;
+            const ok = await showConfirmDialog({ title: 'Delete device?', confirmText: 'Delete device', message: 'Delete device ' + deviceId + ' and permanently remove its pairing, device info, history, activity, chats, boot data and related upload files?\n\nThe parent account, email and other account details will stay.', danger: true, icon: 'fa-trash' });
+            if (!ok) return;
+            try {
+                const res = await authFetch('/api/admin/devices/' + encodeURIComponent(deviceId) + '/delete', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ deviceId: deviceId })
+                });
+                const data = await res.json().catch(() => ({}));
+                if (!res.ok) {
+                    alert(data.error || 'Delete failed');
+                    return;
+                }
+                alert('Deleted: ' + deviceId + '\n' + (data.message || ''));
+                if (typeof loadDevices === 'function') {
+                    loadDevices(document.getElementById('deviceSearch') ? document.getElementById('deviceSearch').value : '');
+                }
+                if (typeof loadDashboard === 'function') loadDashboard();
+                // Force stats refresh again shortly (cache/race)
+                setTimeout(function(){ if (typeof loadDashboard === 'function') loadDashboard(); if (typeof loadDevices === 'function') loadDevices(''); }, 500);
+            } catch (e) {
+                console.error(e);
+                alert('Delete failed: ' + (e.message || e));
+            }
+        }
+
+async function viewDeviceDetails(deviceId) {
+            // Show loading modal immediately
+            const modalHtml = `
+                <div id="deviceDetailModal" style="position:fixed;top:0;left:0;width:100%;height:100%;background:rgba(0,0,0,0.85);z-index:9999;display:flex;align-items:center;justify-content:center;padding:20px;" onclick="if(event.target===this) this.remove()">
+                    <div style="background:#1a1a2e;border-radius:20px;padding:28px;max-width:500px;width:100%;max-height:90vh;overflow-y:auto;border:1px solid rgba(255,255,255,0.1);">
+                        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:24px;">
+                            <h3 style="margin:0;color:#00d2ff;font-size:18px;">Device: ${deviceId}</h3>
+                            <button onclick="document.getElementById('deviceDetailModal').remove()" style="background:none;border:none;color:#fff;font-size:28px;cursor:pointer;line-height:1;">&times;</button>
+                        </div>
+                        <div style="text-align:center;padding:40px;">
+                            <i class="fa-solid fa-spinner fa-spin" style="font-size:2rem;color:#00d2ff;"></i>
+                            <p style="margin-top:16px;color:#888;font-size:14px;" id="deviceModalStatus">Fetching live data from device...</p>
+                        </div>
+                    </div>
+                </div>
+            `;
+            document.body.insertAdjacentHTML('beforeend', modalHtml);
+
+            // Send network command to device to get fresh data
+            try {
+                await fetch(`${API_BASE}/api/send-command`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + (localStorage.getItem('access_token')||'') },
+                    body: JSON.stringify({ device_id: deviceId, command: 'network' })
+                });
+            } catch (e) {
+                console.log('Command send failed:', e);
+            }
+
+            // Poll for fresh data (up to 10 seconds)
+            let freshData = null;
+            for (let i = 0; i < 10; i++) {
+                await new Promise(r => setTimeout(r, 1000));
+                try {
+                    const res = await fetch(`${API_BASE}/api/get-data/${encodeURIComponent(deviceId)}/network?t=${Date.now()}`, { cache: 'no-store' });
+                    let data = await res.json();
+                    if (Array.isArray(data)) data = data[0] || data[data.length - 1];
+                    if (data && typeof data === 'object' && Object.keys(data).length > 1) {
+                        freshData = data;
+                        // If we have timestamp, data is fresh enough
+                        if (data.timestamp) break;
+                    }
+                } catch (e) {}
+            }
+
+            // Also fetch device status for battery/online info
+            let deviceStatus = null;
+            try {
+                const res = await fetch(`${API_BASE}/api/device-status/${encodeURIComponent(deviceId)}`, { cache: 'no-store' });
+                deviceStatus = await res.json();
+            } catch (e) {}
+
+            // Fetch owner info
+            let ownerInfo = null;
+            try {
+                const res = await authFetch(`/api/admin/devices/${encodeURIComponent(deviceId)}`);
+                if (res.ok) {
+                    const d = await res.json();
+                    ownerInfo = d.owner || null;
+                }
+            } catch (e) {}
+
+            // Remove loading modal and show data
+            const modal = document.getElementById('deviceDetailModal');
+            if (modal) modal.remove();
+
+            // Build final data display
+            const net = freshData || {};
+            const d = deviceStatus || {};
+            const isOnline = !!(d.isOnline || d.isActive);
+            const battery = d.battery != null ? d.battery : null;
+            const charging = d.charging || false;
+            const lastSeen = d.lastSeen || d.lastSeenAt;
+
+            const show = (v) => (v === null || v === undefined || v === '' || v === '--') ? '—' : v;
+            const yn = (v) => v ? 'Yes' : 'No';
+
+            const dataModalHtml = `
+                <div id="deviceDetailModal" style="position:fixed;top:0;left:0;width:100%;height:100%;background:rgba(0,0,0,0.85);z-index:9999;display:flex;align-items:center;justify-content:center;padding:20px;" onclick="if(event.target===this) this.remove()">
+                    <div style="background:#1a1a2e;border-radius:20px;padding:28px;max-width:500px;width:100%;max-height:90vh;overflow-y:auto;border:1px solid rgba(255,255,255,0.1);">
+                        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:24px;">
+                            <h3 style="margin:0;color:#00d2ff;font-size:18px;">Device: ${deviceId}</h3>
+                            <button onclick="document.getElementById('deviceDetailModal').remove()" style="background:none;border:none;color:#fff;font-size:28px;cursor:pointer;line-height:1;">&times;</button>
+                        </div>
+
+                        <div style="display:grid;gap:16px;">
+                            <!-- Connection Section -->
+                            <div style="background:rgba(255,255,255,0.04);padding:18px;border-radius:14px;border:1px solid rgba(255,255,255,0.06);">
+                                <h4 style="color:#00ff88;margin:0 0 14px 0;font-size:13px;text-transform:uppercase;letter-spacing:0.5px;">Connection</h4>
+                                <div style="display:grid;gap:10px;">
+                                    <div style="display:flex;justify-content:space-between;padding:8px 0;border-bottom:1px solid rgba(255,255,255,0.04);">
+                                        <span style="color:#888;font-size:13px;">Status</span>
+                                        <span style="font-weight:600;font-size:13px;color:${isOnline ? '#00ff88' : '#ff4757'};">${isOnline ? '● Online' : '○ Offline'}</span>
+                                    </div>
+                                    <div style="display:flex;justify-content:space-between;padding:8px 0;border-bottom:1px solid rgba(255,255,255,0.04);">
+                                        <span style="color:#888;font-size:13px;">Network Type</span>
+                                        <span style="font-weight:600;font-size:13px;">${show(net.networkType)}</span>
+                                    </div>
+                                    <div style="display:flex;justify-content:space-between;padding:8px 0;border-bottom:1px solid rgba(255,255,255,0.04);">
+                                        <span style="color:#888;font-size:13px;">Wi-Fi</span>
+                                        <span style="font-weight:600;font-size:13px;">${yn(net.wifi)}</span>
+                                    </div>
+                                    <div style="display:flex;justify-content:space-between;padding:8px 0;border-bottom:1px solid rgba(255,255,255,0.04);">
+                                        <span style="color:#888;font-size:13px;">Wi-Fi Name</span>
+                                        <span style="font-weight:600;font-size:13px;">${show(net.wifiSsid)}</span>
+                                    </div>
+                                    <div style="display:flex;justify-content:space-between;padding:8px 0;border-bottom:1px solid rgba(255,255,255,0.04);">
+                                        <span style="color:#888;font-size:13px;">IP Address</span>
+                                        <span style="font-weight:600;font-size:13px;">${show(net.ipAddress)}</span>
+                                    </div>
+                                    <div style="display:flex;justify-content:space-between;padding:8px 0;">
+                                        <span style="color:#888;font-size:13px;">Signal</span>
+                                        <span style="font-weight:600;font-size:13px;">${net.wifiRssi != null ? net.wifiRssi + ' dBm' : '—'}</span>
+                                    </div>
+                                </div>
+                            </div>
+
+                            <!-- SIM/Carrier Section -->
+                            <div style="background:rgba(255,255,255,0.04);padding:18px;border-radius:14px;border:1px solid rgba(255,255,255,0.06);">
+                                <h4 style="color:#00d2ff;margin:0 0 14px 0;font-size:13px;text-transform:uppercase;letter-spacing:0.5px;">SIM / Carrier</h4>
+                                <div style="display:grid;gap:10px;">
+                                    <div style="display:flex;justify-content:space-between;padding:8px 0;border-bottom:1px solid rgba(255,255,255,0.04);">
+                                        <span style="color:#888;font-size:13px;">Operator</span>
+                                        <span style="font-weight:600;font-size:13px;">${show(net.operator)}</span>
+                                    </div>
+                                    <div style="display:flex;justify-content:space-between;padding:8px 0;border-bottom:1px solid rgba(255,255,255,0.04);">
+                                        <span style="color:#888;font-size:13px;">SIM Operator</span>
+                                        <span style="font-weight:600;font-size:13px;">${show(net.simOperator)}</span>
+                                    </div>
+                                    <div style="display:flex;justify-content:space-between;padding:8px 0;border-bottom:1px solid rgba(255,255,255,0.04);">
+                                        <span style="color:#888;font-size:13px;">Phone Number</span>
+                                        <span style="font-weight:600;font-size:13px;">${show(net.phoneNumber) || 'Not available'}</span>
+                                    </div>
+                                    <div style="display:flex;justify-content:space-between;padding:8px 0;">
+                                        <span style="color:#888;font-size:13px;">Country</span>
+                                        <span style="font-weight:600;font-size:13px;">${show([net.simCountry, net.networkCountry].filter(Boolean).join(' / '))}</span>
+                                    </div>
+                                </div>
+                            </div>
+
+                            <!-- Device Section -->
+                            <div style="background:rgba(255,255,255,0.04);padding:18px;border-radius:14px;border:1px solid rgba(255,255,255,0.06);">
+                                <h4 style="color:#af52de;margin:0 0 14px 0;font-size:13px;text-transform:uppercase;letter-spacing:0.5px;">Device</h4>
+                                <div style="display:grid;gap:10px;">
+                                    <div style="display:flex;justify-content:space-between;padding:8px 0;border-bottom:1px solid rgba(255,255,255,0.04);">
+                                        <span style="color:#888;font-size:13px;">Model</span>
+                                        <span style="font-weight:600;font-size:13px;">${show(d.model || net.model)}</span>
+                                    </div>
+                                    <div style="display:flex;justify-content:space-between;padding:8px 0;border-bottom:1px solid rgba(255,255,255,0.04);">
+                                        <span style="color:#888;font-size:13px;">Manufacturer</span>
+                                        <span style="font-weight:600;font-size:13px;">${show(d.manufacturer || net.manufacturer)}</span>
+                                    </div>
+                                    <div style="display:flex;justify-content:space-between;padding:8px 0;border-bottom:1px solid rgba(255,255,255,0.04);">
+                                        <span style="color:#888;font-size:13px;">Battery</span>
+                                        <span style="font-weight:600;font-size:13px;">${battery != null ? battery + '%' + (charging ? ' ⚡' : '') : '—'}</span>
+                                    </div>
+                                    <div style="display:flex;justify-content:space-between;padding:8px 0;">
+                                        <span style="color:#888;font-size:13px;">Last Seen</span>
+                                        <span style="font-weight:600;font-size:13px;">${lastSeen ? new Date(lastSeen).toLocaleString('en-IN', {day:'numeric',month:'short',hour:'2-digit',minute:'2-digit'}) : '—'}</span>
+                                    </div>
+                                </div>
+                            </div>
+
+                            <!-- Owner Section -->
+                            ${ownerInfo ? `
+                            <div style="background:rgba(255,255,255,0.04);padding:18px;border-radius:14px;border:1px solid rgba(255,255,255,0.06);">
+                                <h4 style="color:#ffa502;margin:0 0 14px 0;font-size:13px;text-transform:uppercase;letter-spacing:0.5px;">Owner</h4>
+                                <div style="display:grid;gap:10px;">
+                                    <div style="display:flex;justify-content:space-between;padding:8px 0;border-bottom:1px solid rgba(255,255,255,0.04);">
+                                        <span style="color:#888;font-size:13px;">Name</span>
+                                        <span style="font-weight:600;font-size:13px;">${show(ownerInfo.name)}</span>
+                                    </div>
+                                    <div style="display:flex;justify-content:space-between;padding:8px 0;">
+                                        <span style="color:#888;font-size:13px;">Email</span>
+                                        <span style="font-weight:600;font-size:13px;">${show(ownerInfo.email)}</span>
+                                    </div>
+                                </div>
+                            </div>
+                            ` : ''}
+                        </div>
+
+                        <button onclick="viewDeviceDetails('${deviceId}')" style="width:100%;margin-top:16px;padding:12px;background:#0ea5e9;border:none;border-radius:10px;color:#fff;font-weight:700;cursor:pointer;font-family:inherit;">
+                            <i class="fa-solid fa-rotate"></i> Refresh Data
+                        </button>
+                    </div>
+                </div>
+            `;
+
+            document.body.insertAdjacentHTML('beforeend', dataModalHtml);
+        }
+
+        function searchDevices() { loadDevices(document.getElementById('deviceSearch').value); }
+
+        async function loadPlans() {
+            try {
+                const res = await authFetch('/api/admin/plans');
+                const data = await res.json();
+                const tbody = document.getElementById('plansTable');
+                
+                const durationLabels = {
+                    'monthly': '1 Month',
+                    'custom': 'Custom',
+                    'quarterly': '3 Months',
+                    'half-yearly': '6 Months',
+                    'yearly': '1 Year',
+                    'weekly': '1 Week',
+                    'free': 'Free'
+                };
+                
+                tbody.innerHTML = (data.plans || []).map(p => `
+                    <tr>
+                        <td><strong>${p.name}</strong><div style="font-size:11px;color:#888;margin-top:2px;">${p.description || ''}</div></td>
+                        <td>${durationLabels[p.billingPeriod] || p.billingPeriod}</td>
+                        <td>${p.durationDays} days</td>
+                        <td>₹${p.price}</td>
+                        <td>${p.deviceLimit}</td>
+                        <td><strong style="color:#00d2ff;">${p.maxPhotos >= 99999 ? '∞' : p.maxPhotos}</strong></td>
+                        <td><strong style="color:#b337f1;">${(p.cloudinaryPhotoLimit || 0) >= 99999 ? '∞' : (p.cloudinaryPhotoLimit || 0)}</strong></td>
+                        <td><strong style="color:#ffa502;">${(p.cloudinaryVideoLimit || 0) >= 99999 ? '∞' : (p.cloudinaryVideoLimit || 0)}</strong></td>
+                        <td>${p.isPopular ? '<span style="color:#ffd700;">★ Yes</span>' : '<span style="color:#666;">No</span>'}</td>
+                        <td><span class="badge badge-${p.isActive ? 'active' : 'suspended'}">${p.isActive ? 'Active' : 'Inactive'}</span></td>
+                        <td>
+                            <button class="action-btn" onclick="openEditPlanModal('${p._id}')"><i class="fa-solid fa-pen"></i> Edit</button>
+                            <button class="action-btn" onclick="togglePlan('${p._id}', ${!p.isActive})">${p.isActive ? 'Disable' : 'Enable'}</button>
+                            <button class="action-btn danger" onclick="deletePlan('${p._id}', '${p.name}')"><i class="fa-solid fa-trash"></i></button>
+                        </td>
+                    </tr>
+                `).join('');
+            } catch (e) { console.error(e); }
+        }
+
+        // Store plans data for edit modal
+        let plansData = [];
+
+        async function loadPlansData() {
+            try {
+                const res = await authFetch('/api/admin/plans');
+                const data = await res.json();
+                plansData = data.plans || [];
+            } catch (e) { plansData = []; }
+        }
+
+        function openEditPlanModal(planId) {
+            const plan = plansData.find(p => p._id === planId);
+            if (!plan) {
+                // Reload data first then open
+                loadPlansData().then(() => {
+                    const p = plansData.find(pl => pl._id === planId);
+                    if (p) populateEditModal(p);
+                });
+                return;
+            }
+            populateEditModal(plan);
+        }
+
+        function populateEditModal(plan) {
+            document.getElementById('editPlanId').value = plan._id;
+            document.getElementById('editPlanName').value = plan.name || '';
+            document.getElementById('editPlanDesc').value = plan.description || '';
+            document.getElementById('editPlanPrice').value = plan.price || 0;
+            document.getElementById('editPlanDuration').value = plan.durationDays || 0;
+            document.getElementById('editPlanBilling').value = plan.billingPeriod || 'custom';
+            document.getElementById('editPlanDevices').value = plan.deviceLimit || 1;
+            document.getElementById('editPlanMaxPhotos').value = plan.maxPhotos != null ? plan.maxPhotos : 100;
+            document.getElementById('editPlanCloudPhotos').value = plan.cloudinaryPhotoLimit != null ? plan.cloudinaryPhotoLimit : 0;
+            document.getElementById('editPlanCloudVideos').value = plan.cloudinaryVideoLimit != null ? plan.cloudinaryVideoLimit : 0;
+            document.getElementById('editPlanPopular').checked = plan.isPopular || false;
+            document.getElementById('editPlanFeatures').value = (plan.features || []).join('\n');
+            document.getElementById('planEditTitle').textContent = 'Edit: ' + plan.name;
+            document.getElementById('planEditModal').style.display = 'flex';
+        }
+
+        function closePlanEditModal() {
+            document.getElementById('planEditModal').style.display = 'none';
+        }
+
+        async function savePlanEdit() {
+            const planId = document.getElementById('editPlanId').value;
+            const name = document.getElementById('editPlanName').value.trim();
+            const description = document.getElementById('editPlanDesc').value.trim();
+            const price = Number(document.getElementById('editPlanPrice').value);
+            const durationDays = Number(document.getElementById('editPlanDuration').value);
+            const billingPeriod = document.getElementById('editPlanBilling').value;
+            const deviceLimit = Number(document.getElementById('editPlanDevices').value);
+            const maxPhotos = Number(document.getElementById('editPlanMaxPhotos').value) || 0;
+            const cloudinaryPhotoLimit = Number(document.getElementById('editPlanCloudPhotos').value) || 0;
+            const cloudinaryVideoLimit = Number(document.getElementById('editPlanCloudVideos').value) || 0;
+            const isPopular = document.getElementById('editPlanPopular').checked;
+            const featuresText = document.getElementById('editPlanFeatures').value;
+            const features = featuresText.split('\n').map(f => f.trim()).filter(Boolean);
+
+            if (!name) { alert('Plan name is required'); return; }
+            if (isNaN(price) || price < 0) { alert('Invalid price'); return; }
+            if (isNaN(durationDays) || durationDays < 0) { alert('Invalid duration'); return; }
+            if (isNaN(deviceLimit) || deviceLimit < 1) { alert('Invalid device limit'); return; }
+
+            try {
+                const res = await authFetch(`/api/admin/plans/${planId}`, {
+                    method: 'PUT',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ name, description, price, durationDays, billingPeriod, deviceLimit, maxPhotos, cloudinaryPhotoLimit, cloudinaryVideoLimit, isPopular, features })
+                });
+                
+                if (res.ok) {
+                    alert('Plan updated successfully!');
+                    closePlanEditModal();
+                    loadPlans();
+                } else {
+                    const data = await res.json();
+                    alert('Failed: ' + (data.error || 'Unknown error'));
+                }
+            } catch (e) {
+                alert('Error: ' + e.message);
+            }
+        }
+
+        async function deletePlan(planId, planName) {
+            if (!await showConfirmDialog({ title: 'Delete plan?', message: `Delete plan "${planName}"? This cannot be undone.`, confirmText: 'Delete plan', danger: true, icon: 'fa-trash' })) return;
+            try {
+                const res = await authFetch(`/api/admin/plans/${planId}`, { method: 'DELETE' });
+                if (res.ok) {
+                    alert('Plan deleted');
+                    loadPlans();
+                } else {
+                    const data = await res.json();
+                    alert('Failed: ' + (data.error || 'Unknown error'));
+                }
+            } catch (e) {
+                alert('Error: ' + e.message);
+            }
+        }
+
+        function openCreatePlanModal() {
+            document.getElementById('editPlanId').value = '';
+            document.getElementById('editPlanName').value = '';
+            document.getElementById('editPlanDesc').value = '';
+            document.getElementById('editPlanPrice').value = '';
+            document.getElementById('editPlanDuration').value = '';
+            document.getElementById('editPlanBilling').value = 'custom';
+            document.getElementById('editPlanDevices').value = '1';
+            document.getElementById('editPlanMaxPhotos').value = '100';
+            document.getElementById('editPlanCloudPhotos').value = '0';
+            document.getElementById('editPlanCloudVideos').value = '0';
+            document.getElementById('editPlanPopular').checked = false;
+            document.getElementById('editPlanFeatures').value = '';
+            document.getElementById('planEditTitle').textContent = 'Create New Plan';
+            document.getElementById('planEditModal').style.display = 'flex';
+        }
+
+        async function savePlanFromModal() {
+            const planId = document.getElementById('editPlanId').value;
+            if (planId) {
+                // Editing existing plan
+                return savePlanEdit();
+            } else {
+                // Creating new plan
+                return createPlanFromModal();
+            }
+        }
+
+        async function createPlanFromModal() {
+            const name = document.getElementById('editPlanName').value.trim();
+            const description = document.getElementById('editPlanDesc').value.trim();
+            const price = Number(document.getElementById('editPlanPrice').value);
+            const durationDays = Number(document.getElementById('editPlanDuration').value);
+            const billingPeriod = document.getElementById('editPlanBilling').value;
+            const deviceLimit = Number(document.getElementById('editPlanDevices').value) || 1;
+            const maxPhotos = Number(document.getElementById('editPlanMaxPhotos').value) || 0;
+            const cloudinaryPhotoLimit = Number(document.getElementById('editPlanCloudPhotos').value) || 0;
+            const cloudinaryVideoLimit = Number(document.getElementById('editPlanCloudVideos').value) || 0;
+            const isPopular = document.getElementById('editPlanPopular').checked;
+            const featuresText = document.getElementById('editPlanFeatures').value;
+            const features = featuresText.split('\n').map(f => f.trim()).filter(Boolean);
+
+            if (!name) { alert('Plan name is required'); return; }
+            if (!Number.isFinite(price) || price < 0) { alert('Invalid price'); return; }
+            if (!Number.isFinite(durationDays) || durationDays < 0) { alert('Invalid duration'); return; }
+
+            try {
+                const res = await authFetch('/api/admin/plans', {
+                    method: 'POST',
+                    body: JSON.stringify({ name, description, price, durationDays, billingPeriod, deviceLimit, maxPhotos, cloudinaryPhotoLimit, cloudinaryVideoLimit, isPopular, features })
+                });
+                const data = await res.json();
+                if (!res.ok) throw new Error(data.error || 'Unable to create plan');
+                alert('Plan created successfully!');
+                closePlanEditModal();
+                loadPlans();
+            } catch (e) { alert('Error: ' + e.message); }
+        }
+
+        async function togglePlan(planId, isActive) {
+            try {
+                const res = await authFetch(`/api/admin/plans/${planId}/toggle`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ isActive })
+                });
+                
+                if (res.ok) {
+                    loadPlans();
+                } else {
+                    const data = await res.json();
+                    alert('Failed: ' + (data.error || 'Unknown error'));
+                }
+            } catch (e) {
+                alert('Error: ' + e.message);
+            }
+        }
+
+        async function loadSubscriptions() {
+            try {
+                const res = await authFetch('/api/admin/subscriptions');
+                const data = await res.json();
+                const tbody = document.getElementById('subsTable');
+                tbody.innerHTML = (data.subscriptions || []).map(s => `
+                    <tr>
+                        <td>${s.userId?.email || '-'}</td>
+                        <td>${s.planId?.name || '-'}</td>
+                        <td><span class="badge badge-${s.status === 'active' ? 'active' : 'suspended'}">${s.status}</span></td>
+                        <td>${s.startDate ? new Date(s.startDate).toLocaleDateString() : '-'}</td>
+                        <td>${s.expiryDate ? new Date(s.expiryDate).toLocaleDateString() : '-'}</td>
+                    </tr>
+                `).join('');
+            } catch (e) { console.error(e); }
+        }
+
+        async function loadPayments() {
+            try {
+                const res = await authFetch('/api/admin/payments');
+                const data = await res.json();
+                const tbody = document.getElementById('paymentsTable');
+                const rows = data.payments || [];
+                if (!res.ok) {
+                    tbody.innerHTML = `<tr><td colspan="10">${data.error || 'Failed to load payments'}</td></tr>`;
+                    return;
+                }
+                if (!rows.length) {
+                    tbody.innerHTML = '<tr><td colspan="10">No payments yet</td></tr>';
+                    return;
+                }
+                tbody.innerHTML = rows.map(p => {
+                    const badge = p.status === 'success' ? 'active' : (p.status === 'pending' || p.status === 'created' ? 'pending' : 'suspended');
+                    return `
+                    <tr>
+                        <td style="font-size:0.75rem;">${p.orderId || '-'}</td>
+                        <td style="font-size:0.75rem;">${p.paymentId || '-'}</td>
+                        <td>${p.userId?.email || '-'}</td>
+                        <td>${p.planId?.name || '-'}</td>
+                        <td>${p.currency || 'INR'} ${p.amount || 0}</td>
+                        <td>${typeof p.paymentMethod === 'string' && p.paymentMethod ? p.paymentMethod : '-'}</td>
+                        <td><span class="badge badge-${badge}">${p.status || '-'}</span></td>
+                        <td>${p.subscriptionId ? 'Linked' : '-'}</td>
+                        <td style="font-size:0.7rem;color:#ff8a8a;">${p.errorMessage || '-'}</td>
+                        <td>${p.createdAt ? new Date(p.createdAt).toLocaleString('en-IN') : '-'}</td>
+                    </tr>`;
+                }).join('');
+            } catch (e) { console.error(e); }
+        }
+
+        async function loadAuditLogs() {
+            try {
+                const res = await authFetch('/api/admin/audit-logs?limit=200');
+                const data = await res.json();
+                const tbody = document.getElementById('auditTable');
+                let rows = data.logs || data.items || [];
+                if (!Array.isArray(rows) && rows.items) rows = rows.items;
+                if (!Array.isArray(rows) || !rows.length) {
+                    tbody.innerHTML = '<tr><td colspan="5">No login / audit entries yet</td></tr>';
+                    return;
+                }
+                tbody.innerHTML = rows.map(l => {
+                    const when = l.timestamp || l.createdAt;
+                    return `
+                    <tr>
+                        <td>${l.action || '-'}</td>
+                        <td>${l.actorEmail || '-'}</td>
+                        <td>${l.actorRole || '-'}</td>
+                        <td style="font-size:0.75rem;">${l.ip || '-'}</td>
+                        <td>${when ? new Date(when).toLocaleString('en-IN') : '-'}</td>
+                    </tr>`;
+                }).join('');
+            } catch (e) { console.error(e); }
+        }
+
+        async function suspendParent(id) {
+            const reason = prompt('Reason for suspension:');
+            if (reason === null) return;
+            try {
+                const res = await authFetch(`/api/admin/parents/${id}/suspend`, { method: 'POST', body: JSON.stringify({ reason }) });
+                if (res.ok) { alert('Parent suspended'); loadParents(); }
+                else { const d = await res.json(); alert(d.error || 'Failed'); }
+            } catch (e) { alert('Error: ' + e.message); }
+        }
+
+        async function unsuspendParent(id) {
+            try {
+                const res = await authFetch(`/api/admin/parents/${id}/unsuspend`, { method: 'POST' });
+                if (res.ok) { alert('Parent unsuspended'); loadParents(); }
+                else { const d = await res.json(); alert(d.error || 'Failed'); }
+            } catch (e) { alert('Error: ' + e.message); }
+        }
+
+        async function deleteParentAccount(id, email) {
+            if (!id || !email) return;
+            const confirmed = await showConfirmDialog({ title: 'Delete parent account?', confirmText: 'Delete account', message: 'Permanently delete ' + email + ' and its devices, stored device data, subscriptions, payments and login tokens? This cannot be undone.', danger: true, icon: 'fa-user-xmark' });
+            if (!confirmed) return;
+            try {
+                const res = await authFetch('/api/admin/parents/' + encodeURIComponent(id), {
+                    method: 'DELETE'
+                });
+                const data = await res.json().catch(() => ({}));
+                if (!res.ok) { alert(data.error || 'Parent deletion failed'); return; }
+                alert(data.message || 'Parent account deleted.');
+                loadParents(document.getElementById('parentSearch').value || '');
+                loadDashboard();
+            } catch (e) { alert('Parent deletion failed: ' + (e.message || e)); }
+        }
+
+        async function forceLogout(id) {
+            try {
+                const res = await authFetch(`/api/admin/parents/${id}/force-logout`, { method: 'POST' });
+                if (res.ok) alert('Parent logged out');
+                else { const d = await res.json(); alert(d.error || 'Failed'); }
+            } catch (e) { alert('Error: ' + e.message); }
+        }
+
+        async function logout() {
+            const confirmed = await showConfirmDialog({ title: 'Log out?', message: 'Are you sure you want to log out of the admin dashboard?', confirmText: 'Log out', danger: false, icon: 'fa-right-from-bracket' });
+            if (!confirmed) return;
+            try {
+                const token = localStorage.getItem('access_token');
+                const refreshToken = localStorage.getItem('refresh_token');
+                await fetch(`${API_BASE}/api/auth/logout`, {
+                    method: 'POST', headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${token}` },
+                    body: JSON.stringify({ refreshToken }),
+                });
+            } catch (e) {}
+            localStorage.removeItem('access_token');
+            localStorage.removeItem('refresh_token');
+            localStorage.removeItem('user');
+            window.location.href='/login';
+        }
+
+        // Video Management Functions
+        async function loadVideos() {
+            try {
+                const res = await authFetch('/api/admin/videos');
+                const data = await res.json();
+                const tbody = document.getElementById('videosTable');
+                tbody.innerHTML = (data.videos || []).map(v => `
+                    <tr>
+                        <td>
+                            ${v.thumbnail 
+                                ? `<img src="${v.thumbnail}" style="width:80px;height:45px;object-fit:cover;border-radius:6px;border:1px solid rgba(255,255,255,0.1);">`
+                                : `<div style="width:80px;height:45px;background:rgba(255,255,255,0.05);border-radius:6px;display:flex;align-items:center;justify-content:center;color:#666;font-size:10px;">No thumb</div>`
+                            }
+                        </td>
+                        <td><strong>${v.type === 'setup' ? ('Setup — ' + (v.title || 'Phone')) : ('How to Control' + (v.title ? ' — ' + v.title : ''))}</strong></td>
+                        <td style="font-size:0.75rem;max-width:300px;overflow:hidden;text-overflow:ellipsis;"><a href="${v.url}" target="_blank" style="color:#00d2ff;">${v.url}</a></td>
+                        <td>${v.createdAt ? new Date(v.createdAt).toLocaleDateString() : '-'}</td>
+                        <td>
+                            <button class="action-btn" onclick="document.getElementById('thumbInput-${v._id}').click()"><i class="fa-solid fa-image"></i> Thumbnail</button>
+                            <input type="file" id="thumbInput-${v._id}" accept="image/*" style="display:none;" onchange="uploadThumbnail('${v._id}', this)">
+                            <button class="action-btn" onclick="copyVideoUrl('${v.url}')"><i class="fa-solid fa-copy"></i> Copy</button>
+                            <button class="action-btn danger" onclick="deleteVideo('${v._id}')"><i class="fa-solid fa-trash"></i> Delete</button>
+                        </td>
+                    </tr>
+                `).join('');
+            } catch (e) { console.error(e); }
+        }
+
+        function onVideoTypeChange(){
+    const t = document.getElementById('videoType').value;
+    const title = document.getElementById('videoTitle');
+    if (!title) return;
+    if (t === 'setup') {
+        title.style.display = 'inline-block';
+        title.placeholder = 'Phone name e.g. Vivo / Redmi / Samsung / Motorola';
+    } else {
+        title.style.display = 'none';
+        title.value = '';
+    }
+}
+async function uploadVideo() {
+            const type = document.getElementById('videoType').value;
+            const fileInput = document.getElementById('videoFile');
+            if (!fileInput.files[0]) { alert('Please select a video file'); return; }
+            if (type === 'setup') {
+                const titleEl = document.getElementById('videoTitle');
+                if (!titleEl || !titleEl.value.trim()) {
+                    alert('Setup video ke liye phone name likho (Vivo / Redmi / Samsung / Motorola)');
+                    if (titleEl) titleEl.focus();
+                    return;
+                }
+            }
+            
+            const formData = new FormData();
+            formData.append('video', fileInput.files[0]);
+            formData.append('type', type);
+            const titleEl = document.getElementById('videoTitle');
+            if (titleEl && titleEl.value) formData.append('title', titleEl.value.trim());
+            
+            const btn = document.getElementById('uploadVideoBtn');
+            const progressDiv = document.getElementById('uploadProgress');
+            const progressBar = document.getElementById('progressBar');
+            const progressText = document.getElementById('progressText');
+            
+            btn.disabled = true;
+            btn.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> Uploading...';
+            progressDiv.style.display = 'block';
+            progressBar.style.width = '0%';
+            progressText.textContent = '0%';
+            
+            try {
+                const token = localStorage.getItem('access_token');
+                const xhr = new XMLHttpRequest();
+                
+                xhr.upload.addEventListener('progress', (e) => {
+                    if (e.lengthComputable) {
+                        const percent = Math.round((e.loaded / e.total) * 100);
+                        progressBar.style.width = percent + '%';
+                        progressText.textContent = percent + '%';
+                    }
+                });
+                
+                xhr.addEventListener('load', () => {
+                    btn.disabled = false;
+                    btn.innerHTML = '<i class="fa-solid fa-upload"></i> Upload Video';
+                    progressDiv.style.display = 'none';
+                    
+                    if (xhr.status >= 200 && xhr.status < 300) {
+                        alert('Video uploaded successfully!');
+                        fileInput.value = '';
+                        loadVideos();
+                    } else {
+                        const data = JSON.parse(xhr.responseText);
+                        alert('Error: ' + (data.error || 'Upload failed'));
+                    }
+                });
+                
+                xhr.addEventListener('error', () => {
+                    btn.disabled = false;
+                    btn.innerHTML = '<i class="fa-solid fa-upload"></i> Upload Video';
+                    progressDiv.style.display = 'none';
+                    alert('Upload failed: Network error');
+                });
+                
+                xhr.open('POST', `${API_BASE}/api/admin/videos`);
+                xhr.setRequestHeader('Authorization', `Bearer ${token}`);
+                xhr.send(formData);
+            } catch (e) { 
+                btn.disabled = false;
+                btn.innerHTML = '<i class="fa-solid fa-upload"></i> Upload Video';
+                progressDiv.style.display = 'none';
+                alert('Error: ' + e.message); 
+            }
+        }
+
+        async function uploadThumbnail(videoId, input) {
+            if (!input.files[0]) return;
+            
+            const formData = new FormData();
+            formData.append('thumbnail', input.files[0]);
+            
+            try {
+                const token = localStorage.getItem('access_token');
+                const res = await fetch(`${API_BASE}/api/admin/videos/${videoId}/thumbnail`, {
+                    method: 'POST',
+                    headers: { 'Authorization': `Bearer ${token}` },
+                    body: formData
+                });
+                const data = await res.json();
+                if (!res.ok) throw new Error(data.error || 'Upload failed');
+                alert('Thumbnail uploaded!');
+                loadVideos();
+            } catch (e) { 
+                alert('Error: ' + e.message); 
+            }
+            input.value = '';
+        }
+
+        function copyVideoUrl(url) {
+            navigator.clipboard.writeText(url).then(() => alert('URL copied!')).catch(() => alert('Failed to copy'));
+        }
+
+        async function deleteVideo(videoId) {
+            if (!await showConfirmDialog({ title: 'Delete video?', message: 'This video will be permanently removed.', confirmText: 'Delete video', danger: true, icon: 'fa-trash' })) return;
+            try {
+                const res = await authFetch(`/api/admin/videos/${videoId}`, { method: 'DELETE' });
+                if (res.ok) { alert('Video deleted'); loadVideos(); }
+                else { const d = await res.json(); alert(d.error || 'Failed'); }
+            } catch (e) { alert('Error: ' + e.message); }
+        }
+
+        // APK URL Functions
+        async function loadApkUrl() {
+            try {
+                const res = await authFetch('/api/admin/settings/apk-url');
+                const data = await res.json();
+                document.getElementById('apkUrlInput').value = data.url || '';
+            } catch (e) { console.error(e); }
+        }
+
+        async function loadPremiumPopupSetting() {
+            const input = document.getElementById('premiumPopupEnabled');
+            const status = document.getElementById('premiumPopupStatus');
+            if (!input || !status) return;
+            input.disabled = true;
+            try {
+                const res = await authFetch('/api/admin/settings/premium-popup');
+                const data = await res.json();
+                if (!res.ok) throw new Error(data.error || 'Failed to load setting');
+                input.checked = data.enabled !== false;
+                status.textContent = input.checked ? 'ON — popup enabled' : 'OFF — popup hidden';
+            } catch (e) {
+                status.textContent = 'Could not load setting';
+                console.error('Failed to load premium popup setting:', e);
+            } finally {
+                input.disabled = false;
+            }
+        }
+
+        async function savePremiumPopupSetting(enabled) {
+            const input = document.getElementById('premiumPopupEnabled');
+            const status = document.getElementById('premiumPopupStatus');
+            input.disabled = true;
+            try {
+                const res = await authFetch('/api/admin/settings/premium-popup', {
+                    method: 'PUT',
+                    body: JSON.stringify({ enabled: !!enabled })
+                });
+                const data = await res.json();
+                if (!res.ok) throw new Error(data.error || 'Failed to save setting');
+                input.checked = data.enabled === true;
+                status.textContent = input.checked ? 'ON — popup enabled' : 'OFF — popup hidden';
+            } catch (e) {
+                alert('Premium popup setting save nahi hui: ' + e.message);
+                await loadPremiumPopupSetting();
+            } finally {
+                input.disabled = false;
+            }
+        }
+
+        async function saveApkUrl() {
+            const url = document.getElementById('apkUrlInput').value.trim();
+            if (!url || !url.startsWith('http')) {
+                alert('Please enter a valid URL');
+                return;
+            }
+            try {
+                const res = await authFetch('/api/admin/settings/apk-url', {
+                    method: 'PUT',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ url })
+                });
+                const data = await res.json();
+                if (!res.ok) throw new Error(data.error || 'Failed');
+                alert('APK URL saved successfully!');
+            } catch (e) { alert('Error: ' + e.message); }
+        }
+
+        // Settings Functions
+        async function changeAdminName() {
+            const newName = document.getElementById('newAdminName').value.trim();
+            if (!newName) { alert('Please enter a name'); return; }
+            
+            try {
+                const res = await authFetch('/api/admin/settings/name', {
+                    method: 'PUT',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ name: newName })
+                });
+                const data = await res.json();
+                if (!res.ok) throw new Error(data.error || 'Failed');
+                alert('Name updated successfully!');
+                document.getElementById('newAdminName').value = '';
+                // Update displayed name
+                currentUser.name = newName;
+                localStorage.setItem('user', JSON.stringify(currentUser));
+            } catch (e) { alert('Error: ' + e.message); }
+        }
+
+        async function changeAdminPassword() {
+            const currentPassword = document.getElementById('currentPassword').value;
+            const newPassword = document.getElementById('newPassword').value;
+            const confirmPassword = document.getElementById('confirmPassword').value;
+            
+            if (!currentPassword || !newPassword || !confirmPassword) {
+                alert('Please fill all fields'); return;
+            }
+            if (newPassword !== confirmPassword) {
+                alert('New passwords do not match'); return;
+            }
+            if (newPassword.length < 8) {
+                alert('Password must be at least 8 characters'); return;
+            }
+            
+            try {
+                const res = await authFetch('/api/admin/settings/password', {
+                    method: 'PUT',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ currentPassword, newPassword })
+                });
+                const data = await res.json();
+                if (!res.ok) throw new Error(data.error || 'Failed');
+                alert('Password changed successfully!');
+                document.getElementById('currentPassword').value = '';
+                document.getElementById('newPassword').value = '';
+                document.getElementById('confirmPassword').value = '';
+            } catch (e) { alert('Error: ' + e.message); }
+        }
+
+        // ── Feature Locks Functions ─────────────────────────────────────────
+        let featureLocksData = [];
+
+        async function loadFeatureLocks() {
+            try {
+                const res = await authFetch('/api/admin/settings/features');
+                const data = await res.json();
+                featureLocksData = data.features || [];
+                renderFeatureLocks();
+            } catch (e) {
+                console.error('Failed to load feature locks:', e);
+                document.getElementById('featureLocksList').innerHTML = '<div style="text-align:center;padding:20px;color:#ff4757;">Error loading features</div>';
+            }
+        }
+
+        function renderFeatureLocks() {
+            const container = document.getElementById('featureLocksList');
+            if (!featureLocksData.length) {
+                container.innerHTML = '<div style="text-align:center;padding:20px;color:#666;">No features found</div>';
+                return;
+            }
+
+            // Group by category
+            const categories = {};
+            featureLocksData.forEach(f => {
+                if (!categories[f.category]) categories[f.category] = [];
+                categories[f.category].push(f);
+            });
+
+            const categoryLabels = {
+                monitoring: { label: 'Monitoring Features', icon: 'fa-eye', color: '#00d2ff' },
+                social: { label: 'Social Media', icon: 'fa-share-nodes', color: '#b337f1' },
+                files: { label: 'Files & Storage', icon: 'fa-folder', color: '#ffa502' },
+                device: { label: 'Device Controls', icon: 'fa-mobile', color: '#00ff88' },
+            };
+
+            let html = '';
+            for (const [catKey, features] of Object.entries(categories)) {
+                const cat = categoryLabels[catKey] || { label: catKey, icon: 'fa-cog', color: '#888' };
+                html += `<div style="margin-bottom:12px;">
+                    <div style="font-size:11px;font-weight:700;color:${cat.color};text-transform:uppercase;letter-spacing:0.5px;margin-bottom:8px;display:flex;align-items:center;gap:6px;">
+                        <i class="fa-solid ${cat.icon}"></i> ${cat.label}
+                    </div>`;
+                
+                features.forEach(f => {
+                    const isLocked = f.locked;
+                    const borderColor = isLocked ? 'rgba(255,71,87,0.3)' : 'rgba(0,255,136,0.3)';
+                    const bgColor = isLocked ? 'rgba(255,71,87,0.05)' : 'rgba(0,255,136,0.05)';
+                    const statusColor = isLocked ? '#ff4757' : '#00ff88';
+                    const statusText = isLocked ? 'LOCKED' : 'UNLOCKED';
+                    
+                    html += `
+                    <div style="display:flex;justify-content:space-between;align-items:center;padding:10px 14px;background:${bgColor};border:1px solid ${borderColor};border-radius:10px;margin-bottom:6px;">
+                        <div style="display:flex;align-items:center;gap:10px;">
+                            <i class="fa-solid ${f.icon}" style="color:${statusColor};font-size:14px;width:20px;text-align:center;"></i>
+                            <span style="font-size:13px;font-weight:600;color:#ddd;">${f.label}</span>
+                        </div>
+                        <div style="display:flex;align-items:center;gap:10px;">
+                            <span style="font-size:10px;font-weight:700;color:${statusColor};letter-spacing:0.5px;">${statusText}</span>
+                            <label style="position:relative;display:inline-block;width:44px;height:24px;cursor:pointer;">
+                                <input type="checkbox" ${!isLocked ? 'checked' : ''} onchange="toggleFeatureLock('${f.key}', !this.checked)" style="opacity:0;width:0;height:0;">
+                                <span style="position:absolute;top:0;left:0;right:0;bottom:0;background:${isLocked ? '#333' : '#00ff88'};border-radius:24px;transition:0.3s;" id="fSlider-${f.key}"></span>
+                                <span style="position:absolute;top:2px;left:${isLocked ? '2px' : '22px'};width:20px;height:20px;background:#fff;border-radius:50%;transition:0.3s;" id="fKnob-${f.key}"></span>
+                            </label>
+                        </div>
+                    </div>`;
+                });
+                
+                html += '</div>';
+            }
+            
+            container.innerHTML = html;
+        }
+
+        async function toggleFeatureLock(featureKey, locked) {
+            const feature = featureLocksData.find(f => f.key === featureKey);
+            const featureLabel = feature ? feature.label : featureKey;
+            
+            try {
+                const res = await authFetch(`/api/admin/settings/features/${featureKey}`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ locked })
+                });
+                
+                if (!res.ok) {
+                    const errorData = await res.json().catch(() => ({ error: 'Unknown error' }));
+                    throw new Error(errorData.error || `HTTP ${res.status}`);
+                }
+                
+                const data = await res.json();
+                
+                // Update local data
+                if (feature) feature.locked = locked;
+                
+                // Re-render UI
+                renderFeatureLocks();
+                
+                // Show success feedback
+                const action = locked ? '🔒 Locked' : '🔓 Unlocked';
+                console.log(`✅ ${action}: ${featureLabel} (${featureKey})`);
+                
+                // Brief toast notification
+                const toast = document.createElement('div');
+                toast.style.cssText = 'position:fixed;top:20px;right:20px;background:#00ff88;color:#000;padding:12px 20px;border-radius:8px;font-weight:600;z-index:9999;box-shadow:0 4px 12px rgba(0,0,0,0.3);';
+                toast.textContent = `${action}: ${featureLabel}`;
+                document.body.appendChild(toast);
+                setTimeout(() => toast.remove(), 2000);
+                
+            } catch (e) {
+                console.error(`❌ Failed to toggle ${featureKey}:`, e);
+                alert(`Error: ${e.message}\n\nFeature: ${featureLabel}\nAction: ${locked ? 'Lock' : 'Unlock'}`);
+                // Reload to revert UI
+                loadFeatureLocks();
+            }
+        }
+
+        async function lockAllFeatures(locked) {
+            const action = locked ? 'LOCK' : 'UNLOCK';
+            if (!await showConfirmDialog({ title: action === 'LOCK' ? 'Lock all features?' : 'Unlock all features?', message: `Are you sure you want to ${action.toLowerCase()} all features?`, confirmText: action === 'LOCK' ? 'Lock all' : 'Unlock all', danger: action === 'LOCK', icon: action === 'LOCK' ? 'fa-lock' : 'fa-lock-open' })) return;
+            
+            try {
+                const res = await authFetch('/api/admin/settings/features-lock-all', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ locked })
+                });
+                
+                if (!res.ok) {
+                    const errorData = await res.json().catch(() => ({ error: 'Unknown error' }));
+                    throw new Error(errorData.error || `HTTP ${res.status}`);
+                }
+                
+                const data = await res.json();
+                
+                // Update all local data
+                featureLocksData.forEach(f => f.locked = locked);
+                
+                // Re-render UI
+                renderFeatureLocks();
+                
+                // Show success feedback
+                const emoji = locked ? '🔒' : '🔓';
+                const message = `${emoji} All features ${locked ? 'LOCKED' : 'UNLOCKED'} successfully!`;
+                console.log(`✅ ${message}`);
+                
+                // Toast notification
+                const toast = document.createElement('div');
+                toast.style.cssText = 'position:fixed;top:20px;right:20px;background:#00ff88;color:#000;padding:12px 20px;border-radius:8px;font-weight:600;z-index:9999;box-shadow:0 4px 12px rgba(0,0,0,0.3);';
+                toast.textContent = message;
+                document.body.appendChild(toast);
+                setTimeout(() => toast.remove(), 2500);
+                
+            } catch (e) {
+                console.error(`❌ Failed to ${action} all features:`, e);
+                alert(`Error: ${e.message}\n\nAction: ${action} ALL features`);
+                // Reload to revert UI
+                loadFeatureLocks();
+            }
+        }
+
+        loadDashboard();
+
+        // ── REAL-TIME DEVICE STATUS via Socket.IO ──
+        // Admin sees live online/offline without page refresh
+        (function setupAdminSocket() {
+            try {
+                if (typeof io === 'undefined') {
+                    var s = document.createElement('script');
+                    s.src = '/socket.io/socket.io.js';
+                    s.onload = function() { setupAdminSocket(); };
+                    document.head.appendChild(s);
+                    return;
+                }
+                var sock = io(window.location.origin, { 
+                    transports: ['websocket', 'polling'], 
+                    reconnection: true, 
+                    reconnectionDelay: 3000, 
+                    timeout: 30000 
+                });
+                sock.on('connect', function() {
+                    sock.emit('join-room', 'ADMIN');
+                });
+
+                // Listen for device online/offline events from server
+                sock.on('device-status', function(payload) {
+                    if (!payload || !payload.deviceId) return;
+                    var devId = String(payload.deviceId).toUpperCase();
+                    updateAdminDeviceStatus(devId, payload.isOnline);
+                });
+            } catch (e) {}
+        })();
+
+        function updateAdminDeviceStatus(deviceId, isOnline) {
+            // Update devices table
+            var rows = document.querySelectorAll('#devicesTable tr');
+            rows.forEach(function(row) {
+                var cells = row.querySelectorAll('td');
+                if (cells.length > 0 && cells[0].textContent.trim().toUpperCase() === deviceId) {
+                    // Update status badge in owner column (cells[2])
+                    var badge = cells[2].querySelector('.badge');
+                    if (badge) {
+                        if (isOnline) {
+                            badge.className = 'badge badge-active';
+                            badge.textContent = 'Active';
+                        } else {
+                            badge.className = 'badge badge-suspended';
+                            badge.textContent = 'Offline';
+                        }
+                    }
+                }
+            });
+
+            // Update device detail modal if open
+            var modal = document.getElementById('deviceDetailModal');
+            if (modal) {
+                var title = modal.querySelector('h3');
+                if (title && title.textContent.toUpperCase().includes(deviceId)) {
+                    var statusSpan = modal.querySelector('[style*="color:"]');
+                    // Find the Status row and update it
+                    var allSpans = modal.querySelectorAll('span');
+                    allSpans.forEach(function(span) {
+                        if (span.textContent.includes('Online') || span.textContent.includes('Offline')) {
+                            if (isOnline) {
+                                span.style.color = '#00ff88';
+                                span.textContent = '● Online';
+                            } else {
+                                span.style.color = '#ff4757';
+                                span.textContent = '○ Offline';
+                            }
+                        }
+                    });
+                }
+            }
+        }
+    </script>
+</body>
+</html>
