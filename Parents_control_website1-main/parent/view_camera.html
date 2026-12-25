@@ -133,6 +133,10 @@ body {
 /* ── VIDEO AREA ── */
 .video-box {
     flex-grow: 1;
+    /* ── FIX (mobile): without min-height:0 the video's intrinsic height
+       pushed the bottom controls off-screen on phones — the Start/Stop and
+       Switch/Speaker buttons simply were not visible. ── */
+    min-height: 0;
     background: #000;
     position: relative;
     display: flex;
@@ -278,6 +282,9 @@ video {
     display: flex;
     gap: 10px;
     justify-content: center;
+    /* room for the absolutely-positioned labels below the round buttons
+       (they used to be clipped by the controls area on phones) */
+    margin-bottom: 14px;
 }
 
 .btn-icon {
@@ -328,6 +335,21 @@ video {
     text-transform: uppercase;
     letter-spacing: 0.5px;
     white-space: nowrap;
+}
+
+/* ── MOBILE: compact controls so everything (Start/Stop/Switch/Speaker)
+   fits and stays visible on small screens ── */
+@media (max-width: 480px) {
+    .header { padding: 10px 12px; }
+    .controls { padding: 10px 10px 14px; gap: 10px; }
+    .btn-action { padding: 13px 0; font-size: 14px; border-radius: 12px; }
+    .btn-icon { width: 48px; height: 48px; font-size: 19px; }
+    .icon-btns { gap: 18px; margin-bottom: 14px; }
+    .cam-direction { top: 8px; right: 8px; font-size: 10px; }
+}
+@media (max-width: 360px) {
+    .btn-icon { width: 44px; height: 44px; font-size: 17px; }
+    .icon-btns { gap: 14px; }
 }
 </style>
 </head>
@@ -419,7 +441,7 @@ let isFrontCamera = true;
    if no image arrives (ICE/NAT failure — camera LED on, no picture), we ask
    the child to switch to websocket 'camera-frame' snapshots instead. */
 let p2pGraceTimer = null;
-const P2P_GRACE_MS = 12000;
+const P2P_GRACE_MS = 9000;
 let fallbackActive = false;
 let lastFallbackFrameTs = 0;
 /* ── Fallback frame watchdog ──
@@ -623,6 +645,9 @@ function armFallbackWatchdog() {
         const fresh = lastFallbackFrameWallMs > 0
             && (Date.now() - lastFallbackFrameWallMs) < FALLBACK_WATCHDOG_MS;
         if (fresh) { armFallbackWatchdog(); return; }
+        // Socket down: frames can't flow and the child can't hear a re-request
+        // anyway — don't burn a retry, just re-arm and wait for reconnect.
+        if (!socket.connected) { armFallbackWatchdog(); return; }
         if (fallbackRetryCount < FALLBACK_MAX_RETRIES) {
             fallbackRetryCount++;
             console.warn("[Camera] no fallback frames — re-requesting stream ("
@@ -662,6 +687,16 @@ function exitFallbackToP2P() {
             command: "stop_camera_fallback"
         });
     }
+    // ── SAFETY NET: P2P just recovered (track started playing). If the WebRTC
+    // picture does NOT actually show up within the grace window, fall back to
+    // the websocket stream again instead of leaving the child camera dead. ──
+    clearP2PGrace();
+    p2pGraceTimer = setTimeout(() => {
+        p2pGraceTimer = null;
+        if (!isLive && !fallbackActive) {
+            startCameraFallback("no P2P image after fallback exit");
+        }
+    }, P2P_GRACE_MS);
 }
 
 /* ================= BUTTONS ================= */

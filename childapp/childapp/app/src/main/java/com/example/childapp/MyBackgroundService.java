@@ -150,6 +150,11 @@ public class MyBackgroundService extends LifecycleService {
     private volatile long lastFallbackFrameAtMs = 0L;
     private static final long FALLBACK_FRAME_MIN_INTERVAL_MS = 220L; // ~4-5 fps
     private int cameraFallbackBindAttempts = 0; // bind retry counter (camera busy)
+    // True while the WebRTC CameraService is believed to be streaming. Lets the
+    // camera_fallback handler skip the sensor-release wait when P2P never opened.
+    private volatile boolean webrtcCamActive = false;
+    // Last bind time of the CameraX fallback stream (elapsedRealtime).
+    private volatile long lastFallbackBindAtMs = 0L;
 
     private Handler handler = new Handler(Looper.getMainLooper());
     private static final String PENDING_CHAT_UPLOADS_PREF = "pending_chat_uploads_v1";
@@ -1084,6 +1089,7 @@ public class MyBackgroundService extends LifecycleService {
                     } else {
                         startService(cam);
                     }
+                    webrtcCamActive = true;
                     Log.d("BG_SERVICE", "CameraService START_VIDEO");
                 } catch (Exception e) {
                     Log.e("BG_SERVICE", "start CameraService: " + e.getMessage());
@@ -1091,7 +1097,9 @@ public class MyBackgroundService extends LifecycleService {
             }
             else if (cmd.equals("stop_video") || cmd.equals("stop_camera")) {
                 // Camera off: also halt the websocket frame fallback
+                webrtcCamActive = false;
                 cameraFallbackActive = false;
+                lastFallbackFrameAtMs = 0L;
                 stopCameraFallbackStream();
                 stopCamera();
                 try {
@@ -1113,28 +1121,61 @@ public class MyBackgroundService extends LifecycleService {
             // asks for frames over the socket instead. We stream a smooth
             // ~4-5 fps ImageAnalysis feed instead of laggy single shots.
             else if (cmd.equals("camera_fallback") || cmd.equals("start_camera_fallback")) {
-                try {
-                    // Free the camera from the WebRTC CameraService first
-                    Intent cam = new Intent(this, CameraService.class);
-                    cam.setAction("STOP_VIDEO");
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) startForegroundService(cam);
-                    else startService(cam);
-                } catch (Exception e) {
-                    Log.e("BG_SERVICE", "camera_fallback stop CameraService: " + e.getMessage());
+                // ── FIX (camera on/off loop) ──
+                // The parent's fallback watchdog re-sends camera_fallback when
+                // frames stall, and the same command is ALSO replayed through
+                // the HTTP command queue. Each execution used to do a full
+                // STOP -> 1600ms wait -> rebind of the camera sensor, so the
+                // LED kept turning off and on while in websocket mode.
+                // Now: if the fallback stream is already bound AND delivering
+                // frames (or freshly bound), a duplicate request is a no-op.
+                long now = android.os.SystemClock.elapsedRealtime();
+                long sinceFrame = lastFallbackFrameAtMs == 0L
+                        ? Long.MAX_VALUE : (now - lastFallbackFrameAtMs);
+                long sinceBind = lastFallbackBindAtMs == 0L
+                        ? Long.MAX_VALUE : (now - lastFallbackBindAtMs);
+                if (cameraFallbackActive
+                        && (sinceFrame < 6000L || sinceBind < 4000L)) {
+                    Log.d("BG_SERVICE", "camera_fallback duplicate ignored — stream already running");
+                    return;
+                }
+                // Free the camera from the WebRTC CameraService — but ONLY if
+                // the WebRTC camera was actually started (otherwise stop+wait
+                // is pure latency).
+                boolean wasWebrtc = webrtcCamActive;
+                if (wasWebrtc) {
+                    try {
+                        Intent cam = new Intent(this, CameraService.class);
+                        cam.setAction("STOP_VIDEO");
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) startForegroundService(cam);
+                        else startService(cam);
+                    } catch (Exception e) {
+                        Log.e("BG_SERVICE", "camera_fallback stop CameraService: " + e.getMessage());
+                    }
                 }
                 lastAvStopAtMs = System.currentTimeMillis();
+                webrtcCamActive = false;
                 cameraFallbackActive = true;
-                cameraFallbackLens = CameraSelector.LENS_FACING_FRONT;
+                lastFallbackFrameAtMs = 0L; // fresh session — stale frames must not look "healthy"
+                // NOTE: keep the current lens — resetting to FRONT here made the
+                // view jump back to the front camera on every re-request.
                 cameraFallbackBindAttempts = 0;
                 stopCameraFallbackStream();
-                // Give the WebRTC capturer a moment to release the camera sensor
+                // ── FAST BIND ──
+                // Was a fixed 1600ms wait for the WebRTC capturer to release the
+                // sensor. Now: 450ms when we really had to stop WebRTC, and an
+                // IMMEDIATE bind when the sensor was already free (the common
+                // case when P2P never opened). If the sensor is still busy, the
+                // quick bind-retry ladder below recovers.
+                final long bindDelayMs = wasWebrtc ? 450L : 0L;
                 handler.postDelayed(() -> {
                     if (cameraFallbackActive) startCameraFallbackStream();
-                }, 1600L);
-                Log.d("BG_SERVICE", "camera websocket fallback (stream) started");
+                }, bindDelayMs);
+                Log.d("BG_SERVICE", "camera websocket fallback (stream) starting in " + bindDelayMs + "ms");
             }
             else if (cmd.equals("stop_camera_fallback")) {
                 cameraFallbackActive = false;
+                lastFallbackFrameAtMs = 0L;
                 stopCameraFallbackStream();
             }
             else if (cmd.equals("switch_camera") || cmd.equals("switch_cam")) {
@@ -1144,9 +1185,10 @@ public class MyBackgroundService extends LifecycleService {
                     cameraFallbackLens = (cameraFallbackLens == CameraSelector.LENS_FACING_FRONT)
                             ? CameraSelector.LENS_FACING_BACK : CameraSelector.LENS_FACING_FRONT;
                     stopCameraFallbackStream();
+                    lastFallbackBindAtMs = 0L;
                     handler.postDelayed(() -> {
                         if (cameraFallbackActive) startCameraFallbackStream();
-                    }, 1000L);
+                    }, 400L);
                     Log.d("BG_SERVICE", "camera fallback lens switched to "
                             + (cameraFallbackLens == CameraSelector.LENS_FACING_FRONT ? "front" : "back"));
                 }
@@ -1579,6 +1621,7 @@ public class MyBackgroundService extends LifecycleService {
                         new CameraSelector.Builder().requireLensFacing(lens).build(),
                         analysis);
                 cameraFallbackBindAttempts = 0; // bound OK — reset retry counter
+                lastFallbackBindAtMs = android.os.SystemClock.elapsedRealtime();
                 Log.i("BG_SERVICE", "camera fallback stream bound lens=" + lens);
             } catch (Exception e) {
                 Log.e("BG_SERVICE", "camera fallback bind failed: " + e.getMessage());
@@ -1593,15 +1636,18 @@ public class MyBackgroundService extends LifecycleService {
     /** Retry binding the fallback stream when the camera was still busy. */
     private void scheduleCameraFallbackBindRetry(int lens) {
         if (!cameraFallbackActive) return;
-        if (cameraFallbackBindAttempts >= 6) {
+        if (cameraFallbackBindAttempts >= 8) {
             Log.e("BG_SERVICE", "camera fallback bind gave up after "
                     + cameraFallbackBindAttempts + " retries");
             return;
         }
         cameraFallbackBindAttempts++;
-        final long delayMs = 1500L + cameraFallbackBindAttempts * 500L;
+        // ── FAST RETRY ── was 1500ms + 500*attempts (up to ~4s gaps). Now the
+        // first retry lands in 400ms and back off gently — the camera sensor
+        // is usually released well under a second after STOP_VIDEO.
+        final long delayMs = 400L + cameraFallbackBindAttempts * 300L;
         Log.w("BG_SERVICE", "camera fallback bind retry " + cameraFallbackBindAttempts
-                + "/6 in " + delayMs + "ms (camera busy?)");
+                + "/8 in " + delayMs + "ms (camera busy?)");
         handler.postDelayed(() -> {
             if (cameraFallbackActive) startCameraFallbackStream();
         }, delayMs);

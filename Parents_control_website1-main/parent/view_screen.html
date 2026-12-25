@@ -176,20 +176,26 @@
             .screen-container {
                 flex-direction: column; justify-content: flex-start;
                 padding: 2px 5px 5px 5px; gap: 5px;
+                position: relative;
             }
             .phone-frame {
                 height: auto; flex: 1 1 auto; width: 100%; max-width: 100%;
                 min-width: 0; min-height: 0; border-width: 3px; aspect-ratio: auto; margin-bottom: 0;
             }
+            /* ── MOBILE DOCK: keep the nav/control buttons on the SIDE like on
+               desktop, but tiny and semi-transparent so the phone frame stays
+               big and every button stays visible (bottom row used to vanish). ── */
             .side-panel {
-                flex-direction: row; width: 100%; justify-content: center;
-                padding: 6px 8px; background: #111; border-radius: 10px;
-                border: 1px solid #222; margin-bottom: 5px; flex-shrink: 0;
-                flex-wrap: nowrap; gap: 4px; overflow-x: auto;
+                position: absolute; right: 4px; top: 50%; transform: translateY(-50%);
+                flex-direction: column; width: auto; padding: 6px 5px;
+                background: rgba(17, 17, 17, 0.82); border-radius: 14px;
+                border: 1px solid #2a2a2a; margin: 0; flex-shrink: 0;
+                flex-wrap: nowrap; gap: 6px; overflow: visible;
+                backdrop-filter: blur(6px); -webkit-backdrop-filter: blur(6px);
             }
-            .control-btn { width: 42px; height: 42px; min-width: 42px; min-height: 42px; font-size: 0.85rem; }
-            .nav-item { width: 42px; height: 42px; min-width: 42px; min-height: 42px; font-size: 0.85rem; }
-            .nav-divider { width: 1px; height: 42px; margin: 0 2px; background: #444; }
+            .control-btn { width: 38px; height: 38px; min-width: 38px; min-height: 38px; font-size: 0.8rem; }
+            .nav-item { width: 38px; height: 38px; min-width: 38px; min-height: 38px; font-size: 0.8rem; }
+            .nav-divider { width: 100%; height: 1px; margin: 2px 0; background: #444; }
             .res-input-group input { width: 40px; }
         }
     </style>
@@ -277,6 +283,13 @@
         let explicitStartPending = false;
         let lastFrameReceivedAt = 0;
         let freezeWatchdogTimer = null;
+        // ── FREEZE FIX: P2P DataChannel can stay "open" while silently dying
+        // (NAT rebinding, child network switch). While it looked alive we ignored
+        // the Socket.IO relay frames — the canvas froze on the last image.
+        // Track when the last P2P frame actually arrived; if P2P is stale, the
+        // relay frames are accepted again so the screen keeps moving. ──
+        let lastP2PFrameAt = 0;
+        const P2P_STALE_MS = 3000;
         // WebRTC DataChannel for screen frames (zero Render bandwidth)
         let screenPc = null;
         let screenDc = null;
@@ -471,7 +484,7 @@
                 if (!hasRequestedScreen || !currentRoom || !socket.connected) return;
                 const age = Date.now() - lastFrameReceivedAt;
                 // Wait longer before recovery — spam start_screen kills Accessibility screenshot interval
-                if (lastFrameReceivedAt > 0 && age > 15000) {
+                if (lastFrameReceivedAt > 0 && age > 8000) {
                     console.warn("Screen freeze detected (" + Math.round(age/1000) + "s), soft P2P retry");
                     statusText.innerText = "Recovering...";
                     statusText.style.color = "#ffb74d";
@@ -543,6 +556,7 @@
                     // Binary JPEG
                     const jpeg = ev.data;
                     if (!pendingMeta || !jpeg) return;
+                    lastP2PFrameAt = Date.now(); // real P2P liveness signal
                     const metadata = pendingMeta;
                     pendingMeta = null;
                     if (!hasRequestedScreen) return;
@@ -1026,8 +1040,20 @@ async function handleScreenOffer(data) {
         });
 
         socket.on("screen-frame", (metadata, jpeg) => {
-            // When P2P is active, ignore Socket.IO frames (save decoding work)
-            if (screenP2PActive) return;
+            // When P2P is HEALTHY, ignore Socket.IO frames (save decoding work).
+            // A stale P2P channel (no frame in P2P_STALE_MS) must NOT block the
+            // relay — otherwise the screen freezes even though frames arrive.
+            const p2pStale = screenP2PActive && (Date.now() - lastP2PFrameAt > P2P_STALE_MS);
+            if (screenP2PActive && !p2pStale) return;
+            if (p2pStale && !window.__screenP2PStaleWarned) {
+                window.__screenP2PStaleWarned = true;
+                console.warn('[Screen] P2P stalled >' + P2P_STALE_MS + 'ms — using relay frames until P2P recovers');
+                // Kill the zombie channel; its onclose handler re-arms the P2P
+                // retry ladder while the relay keeps the picture live.
+                try { if (screenDc) screenDc.close(); } catch(e){}
+                screenDc = null;
+            }
+            if (!p2pStale) window.__screenP2PStaleWarned = false;
             if (!currentRoom || !hasRequestedScreen || !jpeg) return;
             const timestamp = Number(metadata && metadata.timestamp) || Date.now();
             // Server room fan-out can deliver the same frame twice (device room + _screen room);

@@ -90,7 +90,23 @@ h2{color:var(--primary);letter-spacing:3px;text-transform:uppercase}
 .gallery-item{position:relative;overflow:hidden;border-radius:15px;border:2px solid #1e293b;aspect-ratio:1;cursor:pointer;background:#111827}.gallery-item:hover{border-color:var(--primary)}
 .gallery-img{width:100%;height:100%;object-fit:cover}.gallery-item video{background:#020617}.source-badge{position:absolute;left:7px;bottom:7px;background:#0f172acc;border-radius:12px;padding:4px 8px;font-size:11px}.type-badge{position:absolute;right:7px;bottom:7px;background:#0f172acc;border-radius:12px;padding:4px 8px;font-size:11px;color:var(--gold)}
 .delete-item{position:absolute;right:7px;top:7px;border:0;border-radius:50%;width:32px;height:32px;background:#ef4444dd;color:#fff;cursor:pointer;z-index:2}.delete-item:hover{background:#dc2626}
-.modal{display:none;position:fixed;z-index:10;inset:0;background:#000e;padding-top:5vh}.modal-content{max-width:90%;max-height:78vh}.close{position:absolute;right:30px;top:15px;font-size:42px;cursor:pointer}.modal-actions{margin-top:18px;display:flex;justify-content:center;gap:12px}
+/* ── Lightbox: full-screen, centered, WHOLE photo visible (object-fit:contain) ── */
+.modal{display:none;position:fixed;z-index:10;inset:0;background:#000e;flex-direction:column;justify-content:center;align-items:center}
+.modal .modal-stage{flex:1;display:flex;justify-content:center;align-items:center;min-height:0;width:100%;padding:10px}
+.modal-content{max-width:100%;max-height:100%;width:auto;height:auto;object-fit:contain;display:block}
+.close{position:absolute;right:14px;top:8px;font-size:40px;cursor:pointer;line-height:1;color:#fff;background:#0f172acc;border-radius:50%;width:46px;height:46px;display:flex;align-items:center;justify-content:center;z-index:3}
+.modal-actions{margin:10px 0 16px;display:flex;justify-content:center;gap:12px;flex-wrap:wrap}
+/* ── MOBILE: compact control bar + 3-column grid so buttons and photos fit ── */
+@media (max-width:640px){
+  body{padding:10px 8px}
+  h2{font-size:1.05rem;letter-spacing:1px}
+  .controls{gap:8px;padding:10px;border-radius:16px;margin:12px auto}
+  .btn{padding:8px 10px;font-size:12px;border-radius:16px}
+  .gallery-container{grid-template-columns:repeat(auto-fill,minmax(105px,1fr));gap:8px}
+  .modal .modal-stage{padding:6px}
+  .modal-actions .btn{padding:8px 12px}
+  .close{right:8px;top:6px;font-size:34px;width:40px;height:40px}
+}
 </style>
 </head>
 <body>
@@ -110,7 +126,7 @@ h2{color:var(--primary);letter-spacing:3px;text-transform:uppercase}
 </div>
 <div id="planInfo" style="color:var(--muted);font-size:12px;margin:8px 0"></div>
 <div id="gallery" class="gallery-container"></div>
-<div id="myModal" class="modal"><span class="close" onclick="closeModal()">&times;</span><div id="modalMedia"></div><div class="modal-actions"><a id="downloadLink" class="btn btn-primary" download>Download</a><button class="btn" onclick="closeModal()">Close</button></div></div>
+<div id="myModal" class="modal"><span class="close" onclick="closeModal()">&times;</span><div class="modal-stage" id="modalMedia"></div><div class="modal-actions"><a id="downloadLink" class="btn btn-primary" download>Download</a><button class="btn" onclick="closeModal()">Close</button></div></div>
 <script src="socket.io.min.js"></script>
 <script>
 const BASE_URL='https://parents-control-h3bk.onrender.com';
@@ -274,7 +290,7 @@ function clearGalleryCache(){
 }
 // ── Stop button: halt any in-flight relay / cloud transfer ──
 function stopGalleryTransfer(){const now=Date.now();if(now-lastGalleryBtnClick<400)return;lastGalleryBtnClick=now;isGalleryLoading=false;try{if(socket&&socket.connected&&deviceId){socket.emit('stop_gallery',{target:deviceId,parentSocketId:socket.id,requestId:requestId});console.log('[Gallery] STOP clean',{target:deviceId,requestId})}else if(deviceId){initSocket();setTimeout(()=>{if(socket&&socket.connected)socket.emit('stop_gallery',{target:deviceId,parentSocketId:socket.id,requestId:requestId})},300)}}catch(e){console.warn('[Gallery] stop emit failed',e)}clearTimeout(relayTimer);requestId=null;completedRequestId=null;relayMode=false;queuedRelay=null;setStatus('Gallery stopped — ready for a new request','var(--ok)');debug('Stop complete — clean state')}
-function openModal(item){const box=document.getElementById('modalMedia');box.innerHTML='';const isVideo=itemType(item)==='videos';const media=isVideo?document.createElement('video'):document.createElement('img');media.className='modal-content';media.src=item.url;if(isVideo){media.controls=true;media.autoplay=true;media.playsInline=true}box.appendChild(media);document.getElementById('myModal').style.display='block';const dl=document.getElementById('downloadLink');dl.href=item.url;dl.download=item.name||('gallery-'+Date.now())}
+function openModal(item){const box=document.getElementById('modalMedia');box.innerHTML='';const isVideo=itemType(item)==='videos';const media=isVideo?document.createElement('video'):document.createElement('img');media.className='modal-content';media.src=item.url;if(isVideo){media.controls=true;media.autoplay=true;media.playsInline=true}box.appendChild(media);document.getElementById('myModal').style.display='flex';const dl=document.getElementById('downloadLink');dl.href=item.url;dl.download=item.name||('gallery-'+Date.now())}
 function closeModal(){const media=document.querySelector('#modalMedia video');if(media)media.pause();document.getElementById('myModal').style.display='none';document.getElementById('modalMedia').innerHTML=''}
 window.onclick=e=>{if(e.target===document.getElementById('myModal'))closeModal()};
 // ── stop_gallery when the parent leaves the gallery page ──
