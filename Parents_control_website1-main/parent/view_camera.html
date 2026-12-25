@@ -491,11 +491,21 @@ socket.on("disconnect", (reason) => console.warn("[Socket] DISCONNECTED", reason
 socket.on("connect_error", (err) => console.error("[Socket] CONNECT_ERROR", err));
 
 /* ================= OFFER ================= */
+/* ── FIX: ICE candidates arriving before the remote (offer) description is
+   applied used to throw InvalidStateError and get LOST — the child's relay
+   candidates (TURN) never reached the parent, so P2P died right after the
+   camera LED turned on. Now they are queued and flushed once the remote
+   description is set. ── */
+let pendingCandidates = [];
+let remoteDescriptionSet = false;
+
 socket.on("offer", async (data)=>{
     console.log("[WebRTC] offer received, sdp length=", data && data.sdp ? data.sdp.length : 0);
 
     if (pc) { try { pc.close(); } catch(e){} }
     pc = new RTCPeerConnection(config);
+    pendingCandidates = [];
+    remoteDescriptionSet = false;
 
     pc.ontrack = (event) => {
         const video = document.getElementById("remoteVideo");
@@ -522,16 +532,24 @@ socket.on("offer", async (data)=>{
             }
         } catch (e) { console.warn(e); }
         video.playsInline = true;
-        video.play().then(() => {
+
+        const onPlaying = () => {
             console.log("[WebRTC] play() OK");
             clearP2PGrace();
             // P2P recovered while fallback was active — switch back to live video
             if (fallbackActive) exitFallbackToP2P();
             setLive(true);
-        }).catch(e => {
-            console.warn("[WebRTC] Autoplay blocked, click page once:", e);
+        };
+        // ── FIX: unmuted autoplay is blocked on many browsers → video element
+        // never started → "camera on, no picture". Retry muted (always allowed),
+        // then unmute on the first user tap. ──
+        video.play().then(onPlaying).catch(e => {
+            console.warn("[WebRTC] Autoplay blocked, retrying muted:", e);
+            video.muted = true;
+            video.play().then(onPlaying).catch(()=>{});
             const unlock = () => {
                 video.muted = false;
+                video.volume = speakerOn ? 1.0 : 0;
                 video.play().catch(()=>{});
                 document.removeEventListener("click", unlock);
             };
@@ -552,16 +570,45 @@ socket.on("offer", async (data)=>{
 
     // P2P health: if ICE fails on either side, switch to the websocket fallback
     pc.oniceconnectionstatechange = () => {
-        console.log("[WebRTC] iceConnectionState =", pc.iceConnectionState);
-        if ((pc.iceConnectionState === "failed" || pc.iceConnectionState === "disconnected")
-                && !isLive && !fallbackActive) {
-            startCameraFallback("P2P ICE " + pc.iceConnectionState);
+        const st = pc.iceConnectionState;
+        console.log("[WebRTC] iceConnectionState =", st);
+        // ── FIX: ICE can also FAIL while the stream is already live (NAT
+        // timeout, wifi→mobile switch). Previously nothing happened and the
+        // parent kept a frozen black picture. Fall back to the websocket
+        // stream so the picture keeps flowing. ──
+        if (st === "failed" && !fallbackActive) {
+            if (isLive) { console.warn("[WebRTC] live stream died (ICE failed) — falling back"); setLive(false); }
+            startCameraFallback("P2P ICE failed");
+            return;
+        }
+        if (st === "disconnected" && !isLive && !fallbackActive) {
+            startCameraFallback("P2P ICE disconnected");
         }
     };
 
-    await pc.setRemoteDescription(new RTCSessionDescription({ type: "offer", sdp: data.sdp }));
-    const ans = await pc.createAnswer();
-    await pc.setLocalDescription(ans);
+    try {
+        await pc.setRemoteDescription(new RTCSessionDescription({ type: "offer", sdp: data.sdp }));
+    } catch (e) {
+        console.error("[WebRTC] setRemoteDescription(offer) failed:", e);
+        return;
+    }
+    remoteDescriptionSet = true;
+    // Flush candidates that arrived before the remote description was applied
+    const queued = pendingCandidates;
+    pendingCandidates = [];
+    for (const cand of queued) {
+        try { await pc.addIceCandidate(cand); }
+        catch (e) { console.warn("[WebRTC] flush addIceCandidate failed:", e); }
+    }
+
+    let ans;
+    try {
+        ans = await pc.createAnswer();
+        await pc.setLocalDescription(ans);
+    } catch (e) {
+        console.error("[WebRTC] answer negotiation failed:", e);
+        return;
+    }
 
     socket.emit("answer",{
         target: DEVICE_ID,
@@ -571,13 +618,22 @@ socket.on("offer", async (data)=>{
 
 /* ================= ICE ================= */
 socket.on("candidate", async d=>{
-    if(pc){
-        await pc.addIceCandidate(new RTCIceCandidate({
+    if(!pc || !d) return;
+    let cand;
+    try {
+        cand = new RTCIceCandidate({
             candidate: d.candidate,
             sdpMid: d.sdpMid,
             sdpMLineIndex: d.sdpMLineIndex
-        }));
+        });
+    } catch (e) { console.warn("[WebRTC] bad candidate payload:", e); return; }
+    // Remote description not applied yet? queue — the offer handler flushes it
+    if (!remoteDescriptionSet) {
+        pendingCandidates.push(cand);
+        return;
     }
+    try { await pc.addIceCandidate(cand); }
+    catch (e) { console.warn("[WebRTC] addIceCandidate failed:", e); }
 });
 
 /* ================= CAMERA WEBSOCKET FALLBACK ================= */

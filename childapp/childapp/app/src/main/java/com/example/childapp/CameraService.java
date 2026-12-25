@@ -50,6 +50,14 @@ public class CameraService extends Service {
     private MyCameraManager cameraManager;
     private String deviceId;
 
+    /**
+     * ── FIX (ICE race): parent candidates arriving before the remote answer
+     * is applied failed silently on addIceCandidate and were LOST — P2P died
+     * right after the camera sensor turned on. They are queued here and
+     * flushed as soon as setRemoteDescription(answer) succeeds.
+     */
+    private final List<IceCandidate> pendingCandidates = new ArrayList<>();
+
     private final AtomicBoolean cameraStarted = new AtomicBoolean(false);
     private final AtomicBoolean cameraStarting = new AtomicBoolean(false);
     private final AtomicBoolean stopRequested = new AtomicBoolean(false);
@@ -439,28 +447,71 @@ public class CameraService extends Service {
 
             mSocket.on("answer", args -> {
                 try {
-                    JSONObject data = (JSONObject) args[0];
-                    if (peerConnection != null) {
-                        peerConnection.setRemoteDescription(
-                                new SimpleSdpObserver(),
-                                new SessionDescription(
-                                        SessionDescription.Type.ANSWER,
-                                        data.getString("sdp")));
+                    JSONObject data = (args != null && args.length > 0 && args[0] instanceof JSONObject)
+                            ? (JSONObject) args[0] : null;
+                    if (data == null) return;
+                    PeerConnection pc = peerConnection;
+                    if (pc == null) {
+                        Log.w(TAG, "answer ignored — no PeerConnection");
+                        return;
                     }
-                } catch (Exception e) { e.printStackTrace(); }
+                    // Ignore stale / duplicate answers (e.g. re-offer after a
+                    // parent page reload) — applying them in the wrong
+                    // signaling state crashed the session with "Called in
+                    // wrong state".
+                    PeerConnection.SignalingState sig = pc.signalingState();
+                    if (sig != PeerConnection.SignalingState.HAVE_LOCAL_OFFER) {
+                        Log.w(TAG, "answer ignored — signaling state " + sig);
+                        return;
+                    }
+                    String sdp = data.optString("sdp", "");
+                    if (sdp == null || sdp.isEmpty()) return;
+                    pc.setRemoteDescription(new SimpleSdpObserver() {
+                        @Override public void onSetSuccess() {
+                            Log.d(TAG, "Remote ANSWER applied — flushing queued candidates");
+                            flushPendingCandidates();
+                        }
+                        @Override public void onSetFailure(String err) {
+                            // Previously silent — a failed answer set left the
+                            // camera LED on with a dead peer connection.
+                            Log.e(TAG, "setRemoteDescription(answer) failed: " + err);
+                        }
+                    }, new SessionDescription(SessionDescription.Type.ANSWER, sdp));
+                } catch (Exception e) {
+                    Log.e(TAG, "answer handler", e);
+                }
             });
 
             mSocket.on("candidate", args -> {
                 try {
-                    JSONObject d = (JSONObject) args[0];
-                    if (peerConnection != null) {
-                        peerConnection.addIceCandidate(
-                                new IceCandidate(
-                                        d.getString("sdpMid"),
-                                        d.getInt("sdpMLineIndex"),
-                                        d.getString("candidate")));
+                    JSONObject d = (args != null && args.length > 0 && args[0] instanceof JSONObject)
+                            ? (JSONObject) args[0] : null;
+                    if (d == null) return;
+                    String cand = d.optString("candidate", "");
+                    if (cand == null || cand.isEmpty()) return;
+                    IceCandidate ice = new IceCandidate(
+                            d.optString("sdpMid", "0"),
+                            d.optInt("sdpMLineIndex", 0),
+                            cand);
+                    synchronized (pendingCandidates) {
+                        PeerConnection pc = peerConnection;
+                        if (pc != null && pc.getRemoteDescription() != null
+                                && pc.signalingState() != PeerConnection.SignalingState.CLOSED) {
+                            try {
+                                pc.addIceCandidate(ice);
+                            } catch (Exception e) {
+                                Log.w(TAG, "addIceCandidate failed: " + e.getMessage());
+                            }
+                        } else {
+                            // Answer not applied yet — queue for flush
+                            pendingCandidates.add(ice);
+                            Log.d(TAG, "queued early ICE candidate (pending="
+                                    + pendingCandidates.size() + ")");
+                        }
                     }
-                } catch (Exception e) { e.printStackTrace(); }
+                } catch (Exception e) {
+                    Log.e(TAG, "candidate handler", e);
+                }
             });
 
             mSocket.connect();
@@ -722,11 +773,33 @@ public class CameraService extends Service {
         startStreaming();
     }
 
+    /** Apply candidates that arrived before the remote answer was set. */
+    private void flushPendingCandidates() {
+        List<IceCandidate> toAdd;
+        synchronized (pendingCandidates) {
+            if (pendingCandidates.isEmpty()) return;
+            toAdd = new ArrayList<>(pendingCandidates);
+            pendingCandidates.clear();
+        }
+        PeerConnection pc = peerConnection;
+        if (pc == null) return;
+        for (IceCandidate c : toAdd) {
+            try {
+                pc.addIceCandidate(c);
+            } catch (Exception e) {
+                Log.w(TAG, "flush addIceCandidate failed: " + e.getMessage());
+            }
+        }
+        Log.d(TAG, "Flushed " + toAdd.size() + " queued ICE candidates");
+    }
+
     private void startStreaming() {
         if (peerConnection != null) {
             try { peerConnection.close(); peerConnection.dispose(); } catch (Exception ignored) {}
             peerConnection = null;
         }
+        // A fresh peer connection must not inherit the previous one's candidates
+        synchronized (pendingCandidates) { pendingCandidates.clear(); }
 
         List<PeerConnection.IceServer> servers = new ArrayList<>();
         servers.add(PeerConnection.IceServer.builder("stun:stun.l.google.com:19302").createIceServer());
@@ -745,6 +818,8 @@ public class CameraService extends Service {
         PeerConnection.RTCConfiguration camCfg = new PeerConnection.RTCConfiguration(servers);
         camCfg.sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN;
         camCfg.continualGatheringPolicy = PeerConnection.ContinualGatheringPolicy.GATHER_CONTINUALLY;
+        // Pre-allocate ICE candidate pairs — faster first-frame on mobile NATs
+        camCfg.iceCandidatePoolSize = 4;
 
         peerConnection = peerConnectionFactory.createPeerConnection(camCfg, new PeerConnection.Observer() {
             @Override
@@ -833,6 +908,7 @@ public class CameraService extends Service {
         stopRequested.set(true);
         cameraStarted.set(false);
         cameraStarting.set(false);
+        synchronized (pendingCandidates) { pendingCandidates.clear(); }
 
         // Peer
         try {
