@@ -239,38 +239,8 @@ async function start() {
             }
         });
 
-        // ── CAMERA FRAME RELAY (websocket fallback when camera P2P fails) ──
-        // Same volatile pattern as screen-frame: drop frames instead of buffering.
-        // payload: { target/deviceId, device_id, type, ts, jpeg(base64) }
-        socket.on('camera-frame', (payload) => {
-            if (!payload || typeof payload !== 'object' || !payload.jpeg) return;
-            const frame = { ...payload, senderSocketId: socket.id };
-            if (frame.targetSocketId) {
-                io.to(frame.targetSocketId).volatile.emit('camera-frame', frame);
-                return;
-            }
-            const room = frame.target || frame.deviceId || frame.device_id || frame.targetRoom;
-            if (room) {
-                const roomStr = String(room);
-                const base = normalizeDeviceId(roomStr);
-                socket.to(roomStr).volatile.emit('camera-frame', frame);
-                if (base && base !== roomStr) {
-                    socket.to(base).volatile.emit('camera-frame', frame);
-                }
-                if (base) {
-                    socket.to(base + '_camera').volatile.emit('camera-frame', frame);
-                }
-            }
-        });
-
-        // Camera P2P health report from the child (lets the parent switch to the
-        // websocket fallback faster than its own timeout when ICE fails).
-        socket.on('camera-p2p-status', (payload) => {
-            if (!payload || typeof payload !== 'object') return;
-            const frame = { ...payload, senderSocketId: socket.id };
-            const room = frame.target || frame.deviceId || frame.device_id || 'ADMIN';
-            socket.to(String(room)).emit('camera-p2p-status', frame);
-        });
+        // ── CAMERA FRAME RELAY removed: camera websocket fallback deleted —
+        //    live camera is WebRTC P2P only (offer/answer/candidate below). ──
 
         // ── AUDIO STREAM RELAY: child sends raw binary PCM, no metadata ──
         // The child app emits audio-stream as a bare byte[] with no routing info.

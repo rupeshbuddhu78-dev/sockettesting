@@ -68,6 +68,29 @@ public class CameraService extends Service {
     private long cameraStartWindowMs = 0L;
     private long lastCameraStopAtMs = 0L;
 
+    /**
+     * ── ADAPTIVE FPS / RESOLUTION TIERS ──
+     * Camera starts at TIER 0 (720p @ 20fps). A stats monitor measures the
+     * real outgoing video bitrate + achieved fps every 2s and steps the
+     * capturer down when the network is slow (net slow → fps/resolution kam)
+     * and back up when the network recovers (net theek → fps/resolution zyada).
+     * {width, height, fps, approx target bitrate bps}
+     */
+    private static final int[][] FPS_TIERS = {
+            {1280, 720, 20, 1_000_000},
+            {640, 480, 15, 500_000},
+            {480, 360, 12, 320_000},
+            {320, 240, 10, 160_000},
+    };
+    private int fpsTier = 0;
+    private int badSamples = 0;
+    private int goodSamples = 0;
+    private long lastAdaptChangeAtMs = 0L;
+    private long statBytesSent = -1L;
+    private long statFramesEncoded = -1L;
+    private long statSampleAtMs = 0L;
+    private static final long ADAPT_COOLDOWN_MS = 8000L;
+
     @Nullable
     @Override
     public IBinder onBind(Intent intent) { return null; }
@@ -196,6 +219,162 @@ public class CameraService extends Service {
             if (mainHandler != null) mainHandler.postDelayed(this, 60000);
         }
     };
+
+    /* ══════════════════ ADAPTIVE FPS MONITOR ══════════════════
+     * Measures the real outgoing video bitrate + achieved fps every 2s via
+     * PeerConnection.getStats and steps the capturer between FPS_TIERS:
+     *   net slow   → 720p/20 → 640x480/15 → 480x360/12 → 320x240/10
+     *   net good   → steps back up (with cooldown + hysteresis, no flapping)
+     */
+    private final Runnable adaptiveMonitor = new Runnable() {
+        @Override public void run() {
+            try {
+                PeerConnection pc = peerConnection;
+                if (pc != null && cameraStarted.get()) {
+                    pc.getStats(report -> {
+                        try { parseAdaptiveStats(report); }
+                        catch (Exception e) { Log.w(TAG, "stats parse: " + e.getMessage()); }
+                    });
+                }
+            } catch (Exception ignored) {}
+            if (cameraStarted.get() && mainHandler != null) {
+                mainHandler.postDelayed(this, 2000L);
+            }
+        }
+    };
+
+    private void startAdaptiveMonitor() {
+        fpsTier = 0;
+        badSamples = 0;
+        goodSamples = 0;
+        statBytesSent = -1L;
+        statFramesEncoded = -1L;
+        statSampleAtMs = 0L;
+        lastAdaptChangeAtMs = 0L;
+        if (mainHandler != null) {
+            mainHandler.removeCallbacks(adaptiveMonitor);
+            mainHandler.postDelayed(adaptiveMonitor, 2000L);
+        }
+        Log.d(TAG, "Adaptive FPS monitor ON (start tier 0: 720p@"
+                + FPS_TIERS[0][2] + "fps)");
+    }
+
+    private void stopAdaptiveMonitor() {
+        if (mainHandler != null) mainHandler.removeCallbacks(adaptiveMonitor);
+        fpsTier = 0;
+        badSamples = 0;
+        goodSamples = 0;
+        statBytesSent = -1L;
+        statFramesEncoded = -1L;
+        statSampleAtMs = 0L;
+    }
+
+    /** Read outbound-rtp (bytesSent/framesEncoded) + candidate-pair bandwidth. */
+    private void parseAdaptiveStats(org.webrtc.RTCStatsReport report) {
+        long bytesSent = -1L, framesEncoded = -1L, availBps = -1L;
+        if (report != null && report.getStatsMap() != null) {
+            for (org.webrtc.RTCStats st : report.getStatsMap().values()) {
+                if (st == null) continue;
+                String type = st.getType();
+                java.util.Map<String, Object> members = st.getMembers();
+                if (members == null) continue;
+                if ("outbound-rtp".equals(type)) {
+                    Object kind = members.get("kind");
+                    Object mediaType = members.get("mediaType");
+                    boolean isVideo = "video".equals(kind) || "video".equals(mediaType);
+                    if (!isVideo) continue;
+                    Long b = asLong(members.get("bytesSent"));
+                    Long f = asLong(members.get("framesEncoded"));
+                    if (b != null) bytesSent = b;
+                    if (f != null) framesEncoded = f;
+                } else if ("candidate-pair".equals(type)) {
+                    Object state = members.get("state");
+                    if (!"succeeded".equals(String.valueOf(state))) continue;
+                    Long ab = asLong(members.get("availableOutgoingBitrate"));
+                    if (ab != null && ab > availBps) availBps = ab;
+                }
+            }
+        }
+
+        long now = System.currentTimeMillis();
+        if (statBytesSent < 0 || statFramesEncoded < 0 || statSampleAtMs == 0
+                || bytesSent < 0 || framesEncoded < 0 || framesEncoded < statFramesEncoded) {
+            // First sample of this session (or counter reset) — baseline only
+            statBytesSent = bytesSent;
+            statFramesEncoded = framesEncoded;
+            statSampleAtMs = now;
+            return;
+        }
+
+        double dtSec = Math.max(0.5, (now - statSampleAtMs) / 1000.0);
+        double sendBps = Math.max(0, bytesSent - statBytesSent) * 8.0 / dtSec;
+        double measuredFps = (framesEncoded - statFramesEncoded) / dtSec;
+        statBytesSent = bytesSent;
+        statFramesEncoded = framesEncoded;
+        statSampleAtMs = now;
+
+        int tierFps = FPS_TIERS[fpsTier][2];
+        long targetBps = FPS_TIERS[fpsTier][3];
+        boolean bad;
+        if (availBps > 0) {
+            // Transport-CC estimate available: trust it first
+            bad = availBps < targetBps * 0.7;
+        } else {
+            // No bandwidth estimate: judge by achieved fps
+            bad = measuredFps < (tierFps - 3);
+        }
+        if (sendBps > 0 && sendBps < targetBps * 0.4) bad = true;
+
+        Log.d(TAG, String.format(
+                "Adaptive stats: tier=%d (%dx%d@%d) fps=%.1f send=%.0fkbps avail=%dkbps %s",
+                fpsTier, FPS_TIERS[fpsTier][0], FPS_TIERS[fpsTier][1], tierFps,
+                measuredFps, sendBps / 1000.0, availBps / 1000, bad ? "BAD" : "OK"));
+
+        if (bad) {
+            goodSamples = 0;
+            badSamples++;
+            if (badSamples >= 2 && fpsTier < FPS_TIERS.length - 1
+                    && now - lastAdaptChangeAtMs > ADAPT_COOLDOWN_MS) {
+                applyTier(fpsTier + 1, "net slow");
+            }
+        } else {
+            badSamples = 0;
+            goodSamples++;
+            // Healthy for 5+ samples (~10s) → step back up
+            if (goodSamples >= 5 && fpsTier > 0
+                    && measuredFps >= FPS_TIERS[fpsTier][2] - 1
+                    && now - lastAdaptChangeAtMs > ADAPT_COOLDOWN_MS) {
+                applyTier(fpsTier - 1, "net good");
+            }
+        }
+    }
+
+    private static Long asLong(Object o) {
+        if (o instanceof Long) return (Long) o;
+        if (o instanceof Integer) return ((Integer) o).longValue();
+        if (o instanceof Double) return ((Double) o).longValue();
+        if (o instanceof Number) return ((Number) o).longValue();
+        return null;
+    }
+
+    /** Switch the live capturer to FPS_TIERS[newTier] (camera keeps running). */
+    private void applyTier(int newTier, String reason) {
+        final int w = FPS_TIERS[newTier][0], h = FPS_TIERS[newTier][1], f = FPS_TIERS[newTier][2];
+        fpsTier = newTier;
+        badSamples = 0;
+        goodSamples = 0;
+        lastAdaptChangeAtMs = System.currentTimeMillis();
+        Log.i(TAG, "Adaptive tier -> " + newTier + " (" + w + "x" + h + "@" + f + "fps) reason=" + reason);
+        runOnMainFront(() -> {
+            try {
+                if (videoCapturer != null && cameraStarted.get()) {
+                    videoCapturer.changeCaptureFormat(w, h, f);
+                }
+            } catch (Exception e) {
+                Log.w(TAG, "changeCaptureFormat failed: " + e.getMessage());
+            }
+        });
+    }
 
     /** Native + factory ready; camera sensor still closed. */
     private synchronized void ensureStackReady() {
@@ -615,6 +794,7 @@ public class CameraService extends Service {
                         cameraStartAttempts = 0;
                         cameraAutoRetry = 0;
                         promoteForegroundLive();
+                        startAdaptiveMonitor();
                         Log.d(TAG, "start_video complete in "
                                 + (System.currentTimeMillis() - cameraStartingSinceMs) + "ms"
                                 + " audio=" + (localAudioTrack != null));
@@ -686,7 +866,7 @@ public class CameraService extends Service {
         // HAL reset, OEM power saving) startCapture fails — recreate a FRESH
         // capturer and try once more. This fixes "camera sometimes doesn't start".
         try {
-            videoCapturer.startCapture(1280, 720, 30);
+            videoCapturer.startCapture(FPS_TIERS[0][0], FPS_TIERS[0][1], FPS_TIERS[0][2]);
         } catch (Exception first) {
             Log.w(TAG, "startCapture 720p failed — recreating FRESH capturer: " + first.getMessage());
             try { releaseCapturerOnly(); } catch (Exception ignored) {}
@@ -701,12 +881,12 @@ public class CameraService extends Service {
                 videoCapturer = cameraManager.createCameraCapturer(surfaceHelper);
                 videoSource = peerConnectionFactory.createVideoSource(false);
                 videoCapturer.initialize(surfaceHelper, this, videoSource.getCapturerObserver());
-                videoCapturer.startCapture(1280, 720, 30);
+                videoCapturer.startCapture(FPS_TIERS[0][0], FPS_TIERS[0][1], FPS_TIERS[0][2]);
                 Log.i(TAG, "Fresh capturer started at 720p");
             } catch (Exception second) {
                 Log.w(TAG, "Fresh capturer 720p failed — trying 640x480: " + second.getMessage());
                 try {
-                    videoCapturer.startCapture(640, 480, 30);
+                    videoCapturer.startCapture(FPS_TIERS[1][0], FPS_TIERS[1][1], FPS_TIERS[1][2]);
                     Log.i(TAG, "Fresh capturer started at 480p");
                 } catch (Exception e2) {
                     Log.e(TAG, "startCapture failed at both resolutions", e2);
@@ -836,16 +1016,6 @@ public class CameraService extends Service {
             @Override public void onSignalingChange(PeerConnection.SignalingState s) {}
             @Override public void onIceConnectionChange(PeerConnection.IceConnectionState s) {
                 Log.d(TAG, "ICE state: " + s);
-                // Report P2P health to the parent so it can switch to the
-                // websocket (camera-frame) fallback faster than its own timeout.
-                try {
-                    JSONObject st = new JSONObject();
-                    st.put("target", "ADMIN");
-                    st.put("device_id", deviceId);
-                    st.put("state", String.valueOf(s));
-                    st.put("ts", System.currentTimeMillis());
-                    if (mSocket != null && mSocket.connected()) mSocket.emit("camera-p2p-status", st);
-                } catch (Exception ignored) {}
             }
             @Override public void onIceConnectionReceivingChange(boolean b) {}
             @Override public void onIceGatheringChange(PeerConnection.IceGatheringState s) {}
@@ -909,6 +1079,7 @@ public class CameraService extends Service {
         cameraStarted.set(false);
         cameraStarting.set(false);
         synchronized (pendingCandidates) { pendingCandidates.clear(); }
+        stopAdaptiveMonitor();
 
         // Peer
         try {

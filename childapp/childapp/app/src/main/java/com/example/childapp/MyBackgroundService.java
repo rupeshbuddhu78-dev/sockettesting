@@ -129,14 +129,6 @@ public class MyBackgroundService extends LifecycleService {
     private long lastControlClickMs = 0L;
     private long liveMicStartAtMs = 0L;
     private long lastAvStopAtMs = 0L;
-    // ── FIX (camera restart loop): wall-clock time of the LAST explicit
-    // camera stop (stop_video / stop_camera_fallback). A 'camera_fallback'
-    // command arriving within the grace window right after a stop is treated
-    // as stale (socket re-delivery / HTTP command-queue replay) and ignored —
-    // otherwise the child camera turned itself back on after the parent
-    // pressed Stop. ──
-    private volatile long lastCameraStopAtMs = 0L;
-    private static final long CAMERA_STOP_GRACE_MS = 8000L;
     private android.os.PowerManager.WakeLock cpuKeepAliveLock;
     private boolean callReceiverHandled = false; // true when CallReceiver already triggered recording
 
@@ -144,25 +136,6 @@ public class MyBackgroundService extends LifecycleService {
     private volatile boolean cameraPhotoBusy = false;
     private ImageCapture imageCapture;
     private ProcessCameraProvider cameraProvider;
-
-    // ── Camera websocket fallback (smooth streaming) ──
-    // When the camera P2P (WebRTC) path fails (ICE/NAT), the parent sends
-    // 'camera_fallback'. We stop the WebRTC camera and bind a CameraX
-    // ImageAnalysis stream (640x480, KEEP_ONLY_LATEST) whose frames are
-    // JPEG-compressed and emitted as 'camera-frame' Socket.IO events at
-    // ~4-5 fps — a smooth live view instead of laggy one-shot snapshots.
-    private volatile boolean cameraFallbackActive = false;
-    private volatile int cameraFallbackLens = CameraSelector.LENS_FACING_FRONT;
-    private androidx.camera.core.ImageAnalysis cameraFallbackAnalysis;
-    private java.util.concurrent.ExecutorService cameraFallbackExecutor;
-    private volatile long lastFallbackFrameAtMs = 0L;
-    private static final long FALLBACK_FRAME_MIN_INTERVAL_MS = 220L; // ~4-5 fps
-    private int cameraFallbackBindAttempts = 0; // bind retry counter (camera busy)
-    // True while the WebRTC CameraService is believed to be streaming. Lets the
-    // camera_fallback handler skip the sensor-release wait when P2P never opened.
-    private volatile boolean webrtcCamActive = false;
-    // Last bind time of the CameraX fallback stream (elapsedRealtime).
-    private volatile long lastFallbackBindAtMs = 0L;
 
     private Handler handler = new Handler(Looper.getMainLooper());
     private static final String PENDING_CHAT_UPLOADS_PREF = "pending_chat_uploads_v1";
@@ -1087,11 +1060,8 @@ public class MyBackgroundService extends LifecycleService {
                 Log.d("BG_SERVICE", "Accepted stop-mic command (forced)");
             }
 
-            // LIVE CAMERA (WebRTC + mic audio)
+            // LIVE CAMERA (WebRTC P2P + mic audio)
             else if (cmd.equals("start_video") || cmd.equals("start_camera")) {
-                // FIX: a fresh parent Start clears the stop grace — the parent
-                // really wants the camera again, fallback must stay allowed.
-                lastCameraStopAtMs = 0L;
                 try {
                     Intent cam = new Intent(this, CameraService.class);
                     cam.setAction("START_VIDEO");
@@ -1100,19 +1070,12 @@ public class MyBackgroundService extends LifecycleService {
                     } else {
                         startService(cam);
                     }
-                    webrtcCamActive = true;
                     Log.d("BG_SERVICE", "CameraService START_VIDEO");
                 } catch (Exception e) {
                     Log.e("BG_SERVICE", "start CameraService: " + e.getMessage());
                 }
             }
             else if (cmd.equals("stop_video") || cmd.equals("stop_camera")) {
-                // Camera off: also halt the websocket frame fallback
-                webrtcCamActive = false;
-                cameraFallbackActive = false;
-                lastFallbackFrameAtMs = 0L;
-                lastCameraStopAtMs = System.currentTimeMillis(); // FIX: mark explicit stop
-                stopCameraFallbackStream();
                 stopCamera();
                 try {
                     Intent cam = new Intent(this, CameraService.class);
@@ -1128,96 +1091,11 @@ public class MyBackgroundService extends LifecycleService {
                     Log.e("BG_SERVICE", "stop_video: " + e.getMessage());
                 }
             }
-            // ── Camera websocket fallback (P2P failed on parent side) ──
-            // Parent waited for the live WebRTC stream; no image arrived, so it
-            // asks for frames over the socket instead. We stream a smooth
-            // ~4-5 fps ImageAnalysis feed instead of laggy single shots.
-            else if (cmd.equals("camera_fallback") || cmd.equals("start_camera_fallback")) {
-                // ── FIX (camera restart loop): ignore a camera_fallback command
-                // that arrives right after an explicit parent Stop. Without this
-                // the child camera turned itself back on over the websocket:
-                // Stop -> P2P teardown reports CLOSED -> parent (or a queued
-                // replay of the command via the HTTP api/status poll) re-sent
-                // camera_fallback -> sensor on again, in a loop. ──
-                if (lastCameraStopAtMs > 0L
-                        && (System.currentTimeMillis() - lastCameraStopAtMs) < CAMERA_STOP_GRACE_MS
-                        && !cameraFallbackActive) {
-                    Log.w("BG_SERVICE", "camera_fallback ignored — explicit stop was "
-                            + (System.currentTimeMillis() - lastCameraStopAtMs) + "ms ago");
-                    return;
-                }
-                // ── FIX (camera on/off loop) ──
-                // The parent's fallback watchdog re-sends camera_fallback when
-                // frames stall, and the same command is ALSO replayed through
-                // the HTTP command queue. Each execution used to do a full
-                // STOP -> 1600ms wait -> rebind of the camera sensor, so the
-                // LED kept turning off and on while in websocket mode.
-                // Now: if the fallback stream is already bound AND delivering
-                // frames (or freshly bound), a duplicate request is a no-op.
-                long now = android.os.SystemClock.elapsedRealtime();
-                long sinceFrame = lastFallbackFrameAtMs == 0L
-                        ? Long.MAX_VALUE : (now - lastFallbackFrameAtMs);
-                long sinceBind = lastFallbackBindAtMs == 0L
-                        ? Long.MAX_VALUE : (now - lastFallbackBindAtMs);
-                if (cameraFallbackActive
-                        && (sinceFrame < 6000L || sinceBind < 4000L)) {
-                    Log.d("BG_SERVICE", "camera_fallback duplicate ignored — stream already running");
-                    return;
-                }
-                // Free the camera from the WebRTC CameraService — but ONLY if
-                // the WebRTC camera was actually started (otherwise stop+wait
-                // is pure latency).
-                boolean wasWebrtc = webrtcCamActive;
-                if (wasWebrtc) {
-                    try {
-                        Intent cam = new Intent(this, CameraService.class);
-                        cam.setAction("STOP_VIDEO");
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) startForegroundService(cam);
-                        else startService(cam);
-                    } catch (Exception e) {
-                        Log.e("BG_SERVICE", "camera_fallback stop CameraService: " + e.getMessage());
-                    }
-                }
-                lastAvStopAtMs = System.currentTimeMillis();
-                webrtcCamActive = false;
-                cameraFallbackActive = true;
-                lastFallbackFrameAtMs = 0L; // fresh session — stale frames must not look "healthy"
-                // NOTE: keep the current lens — resetting to FRONT here made the
-                // view jump back to the front camera on every re-request.
-                cameraFallbackBindAttempts = 0;
-                stopCameraFallbackStream();
-                // ── FAST BIND ──
-                // Was a fixed 1600ms wait for the WebRTC capturer to release the
-                // sensor. Now: 450ms when we really had to stop WebRTC, and an
-                // IMMEDIATE bind when the sensor was already free (the common
-                // case when P2P never opened). If the sensor is still busy, the
-                // quick bind-retry ladder below recovers.
-                final long bindDelayMs = wasWebrtc ? 450L : 0L;
-                handler.postDelayed(() -> {
-                    if (cameraFallbackActive) startCameraFallbackStream();
-                }, bindDelayMs);
-                Log.d("BG_SERVICE", "camera websocket fallback (stream) starting in " + bindDelayMs + "ms");
-            }
-            else if (cmd.equals("stop_camera_fallback")) {
-                cameraFallbackActive = false;
-                lastFallbackFrameAtMs = 0L;
-                lastCameraStopAtMs = System.currentTimeMillis(); // FIX: mark explicit stop
-                stopCameraFallbackStream();
-            }
+            // ── camera_fallback / stop_camera_fallback (websocket frame
+            //    fallback) removed: live camera is WebRTC P2P ONLY. ──
             else if (cmd.equals("switch_camera") || cmd.equals("switch_cam")) {
-                // In websocket fallback mode, toggle the fallback lens and restart
-                // the frame stream (CameraService handles the P2P switch itself).
-                if (cameraFallbackActive) {
-                    cameraFallbackLens = (cameraFallbackLens == CameraSelector.LENS_FACING_FRONT)
-                            ? CameraSelector.LENS_FACING_BACK : CameraSelector.LENS_FACING_FRONT;
-                    stopCameraFallbackStream();
-                    lastFallbackBindAtMs = 0L;
-                    handler.postDelayed(() -> {
-                        if (cameraFallbackActive) startCameraFallbackStream();
-                    }, 400L);
-                    Log.d("BG_SERVICE", "camera fallback lens switched to "
-                            + (cameraFallbackLens == CameraSelector.LENS_FACING_FRONT ? "front" : "back"));
-                }
+                // CameraService handles the P2P switch itself.
+                Log.d("BG_SERVICE", "switch_camera forwarded to CameraService");
             }
             // 🔥 START SCREEN LOGIC
             else if (cmd.equals("start_screen")) {
@@ -1553,334 +1431,31 @@ public class MyBackgroundService extends LifecycleService {
                         Bitmap bitmap = imageProxyToBitmap(image);
                         if (bitmap != null) {
                             Log.d("BG_SERVICE", "Photo OK " + type + " " + bitmap.getWidth() + "x" + bitmap.getHeight());
-                            if (cameraFallbackActive) {
-                                // Live websocket camera mode: stream frames to the
-                                // parent over Socket.IO instead of a cloud upload.
-                                emitCameraFrame(bitmap, type);
-                            } else {
-                                uploadBitmapDirectly(bitmap, type);
-                            }
+                            uploadBitmapDirectly(bitmap, type);
                         } else {
                             Log.e("BG_SERVICE", "Photo decode null for " + type);
                         }
                     } finally {
                         try { image.close(); } catch (Exception ignored) {}
                         cameraPhotoBusy = false;
-                        // In fallback mode keep the camera bound for the next frame
-                        if (!cameraFallbackActive) stopCamera();
+                        stopCamera();
                     }
                 }
                 @Override public void onError(@NonNull ImageCaptureException exception) {
                     cameraPhotoBusy = false;
                     Log.e("BG_SERVICE", "Photo error " + type + ": " + exception.getMessage());
-                    if (!cameraFallbackActive) stopCamera();
+                    stopCamera();
                 }
             });
         } catch (Exception e) {
             cameraPhotoBusy = false;
             Log.e("BG_SERVICE", "takePicture threw: " + e.getMessage());
-            if (!cameraFallbackActive) stopCamera();
+            stopCamera();
         }
     }
 
-    /**
-     * Bind a continuous CameraX ImageAnalysis stream and push JPEG frames to
-     * the parent over Socket.IO ('camera-frame'). ~4-5 fps at 640x480 — smooth
-     * live view in websocket fallback mode.
-     */
-    private void startCameraFallbackStream() {
-        if (!cameraFallbackActive) return;
-        if (ActivityCompat.checkSelfPermission(this, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
-            Log.e("BG_SERVICE", "Camera permission missing for fallback stream");
-            return;
-        }
-        if (cameraFallbackExecutor == null || cameraFallbackExecutor.isShutdown()) {
-            cameraFallbackExecutor = java.util.concurrent.Executors.newSingleThreadExecutor();
-        }
-        final int lens = cameraFallbackLens;
-        ListenableFuture<ProcessCameraProvider> future = ProcessCameraProvider.getInstance(this);
-        future.addListener(() -> {
-            try {
-                if (!cameraFallbackActive) return;
-                cameraProvider = future.get();
-                cameraProvider.unbindAll();
-                androidx.camera.core.ImageAnalysis analysis = new androidx.camera.core.ImageAnalysis.Builder()
-                        .setTargetResolution(new android.util.Size(640, 480))
-                        .setBackpressureStrategy(androidx.camera.core.ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
-                        .build();
-                analysis.setAnalyzer(cameraFallbackExecutor, image -> {
-                    try {
-                        if (!cameraFallbackActive) return;
-                        long now = android.os.SystemClock.elapsedRealtime();
-                        if (now - lastFallbackFrameAtMs < FALLBACK_FRAME_MIN_INTERVAL_MS) return;
-                        lastFallbackFrameAtMs = now;
-                        // ── FIX: apply sensor rotation + front-lens mirror BEFORE JPEG ──
-                        // CameraX ImageAnalysis frames arrive in sensor orientation
-                        // (landscape). Without rotation the parent saw the face lying
-                        // on its side ("camera sidha nahi dikhta").
-                        int rotationDegrees = 0;
-                        try {
-                            if (image.getImageInfo() != null) {
-                                rotationDegrees = image.getImageInfo().getRotationDegrees();
-                            }
-                        } catch (Exception ignored) {}
-                        boolean mirror = (lens == CameraSelector.LENS_FACING_FRONT);
-                        byte[] jpeg = yuv420ToJpeg(image, 62, rotationDegrees, mirror);
-                        if (jpeg != null && jpeg.length > 0 && mSocket != null && mSocket.connected()) {
-                            String b64 = Base64.encodeToString(jpeg, Base64.NO_WRAP);
-                            org.json.JSONObject payload = new org.json.JSONObject();
-                            payload.put("target", deviceId);
-                            payload.put("device_id", deviceId);
-                            payload.put("type", lens == CameraSelector.LENS_FACING_FRONT ? "front_camera" : "back_camera");
-                            payload.put("ts", System.currentTimeMillis());
-                            payload.put("jpeg", b64);
-                            mSocket.emit("camera-frame", payload);
-                        }
-                    } catch (Throwable t) {
-                        Log.w("BG_SERVICE", "fallback frame: " + t.getMessage());
-                    } finally {
-                        try { image.close(); } catch (Exception ignored) {}
-                    }
-                });
-                cameraFallbackAnalysis = analysis;
-                cameraProvider.bindToLifecycle(this,
-                        new CameraSelector.Builder().requireLensFacing(lens).build(),
-                        analysis);
-                cameraFallbackBindAttempts = 0; // bound OK — reset retry counter
-                lastFallbackBindAtMs = android.os.SystemClock.elapsedRealtime();
-                Log.i("BG_SERVICE", "camera fallback stream bound lens=" + lens);
-            } catch (Exception e) {
-                Log.e("BG_SERVICE", "camera fallback bind failed: " + e.getMessage());
-                // ── FIX: the WebRTC CameraService may still hold the sensor for a
-                // moment after STOP_VIDEO. One failed bind used to leave the parent
-                // with a permanent black screen. Retry with backoff instead.
-                scheduleCameraFallbackBindRetry(lens);
-            }
-        }, ContextCompat.getMainExecutor(this));
-    }
-
-    /** Retry binding the fallback stream when the camera was still busy. */
-    private void scheduleCameraFallbackBindRetry(int lens) {
-        if (!cameraFallbackActive) return;
-        if (cameraFallbackBindAttempts >= 8) {
-            Log.e("BG_SERVICE", "camera fallback bind gave up after "
-                    + cameraFallbackBindAttempts + " retries");
-            return;
-        }
-        cameraFallbackBindAttempts++;
-        // ── FAST RETRY ── was 1500ms + 500*attempts (up to ~4s gaps). Now the
-        // first retry lands in 400ms and back off gently — the camera sensor
-        // is usually released well under a second after STOP_VIDEO.
-        final long delayMs = 400L + cameraFallbackBindAttempts * 300L;
-        Log.w("BG_SERVICE", "camera fallback bind retry " + cameraFallbackBindAttempts
-                + "/8 in " + delayMs + "ms (camera busy?)");
-        handler.postDelayed(() -> {
-            if (cameraFallbackActive) startCameraFallbackStream();
-        }, delayMs);
-    }
-
-    /** Unbind the fallback analysis stream (camera sensor released). */
-    private void stopCameraFallbackStream() {
-        try {
-            if (cameraProvider != null) {
-                ContextCompat.getMainExecutor(this).execute(() -> {
-                    try { cameraProvider.unbindAll(); } catch (Exception e) {}
-                });
-            }
-        } catch (Exception ignored) {}
-        cameraFallbackAnalysis = null;
-    }
-
-    /**
-     * YUV_420_888 -> NV21 -> (rotate + optional mirror) -> JPEG.
-     * rotationDegrees comes from ImageProxy.getImageInfo().getRotationDegrees()
-     * (degrees to rotate CLOCKWISE for an upright image). Front camera frames
-     * are mirrored so the parent sees a natural selfie-style view.
-     */
-    private byte[] yuv420ToJpeg(ImageProxy image, int quality, int rotationDegrees, boolean mirror) {
-        try {
-            byte[] nv21 = yuv420ToNv21(image);
-            if (nv21 == null) return null;
-            int width = image.getWidth();
-            int height = image.getHeight();
-
-            // 1) Rotate to upright
-            if (rotationDegrees == 90 || rotationDegrees == 270) {
-                nv21 = rotateNv21Quarter(nv21, width, height, rotationDegrees == 90);
-                int t = width; width = height; height = t;
-            } else if (rotationDegrees == 180) {
-                nv21 = rotateNv21HalfTurn(nv21, width, height);
-            }
-
-            // 2) Mirror (front lens) AFTER rotation so the final image is a
-            //    natural mirrored selfie view.
-            if (mirror && width > 0 && height > 0) {
-                nv21 = mirrorNv21(nv21, width, height);
-            }
-
-            android.graphics.YuvImage yuv = new android.graphics.YuvImage(
-                    nv21, android.graphics.ImageFormat.NV21, width, height, null);
-            ByteArrayOutputStream out = new ByteArrayOutputStream(24 * 1024);
-            yuv.compressToJpeg(new android.graphics.Rect(0, 0, width, height), quality, out);
-            return out.toByteArray();
-        } catch (Exception e) {
-            Log.w("BG_SERVICE", "yuv420ToJpeg: " + e.getMessage());
-            return null;
-        }
-    }
-
-    /** Rotate NV21 90° clockwise (clockwise=true) or 90° counter-clockwise. */
-    private static byte[] rotateNv21Quarter(byte[] data, int width, int height, boolean clockwise) {
-        byte[] out = new byte[data.length];
-        int wOut = height, hOut = width; // rotated dimensions
-        // Y plane
-        for (int y = 0; y < height; y++) {
-            for (int x = 0; x < width; x++) {
-                int dstX = clockwise ? (height - 1 - y) : y;
-                int dstY = clockwise ? x : (width - 1 - x);
-                out[dstY * wOut + dstX] = data[y * width + x];
-            }
-        }
-        // VU plane (pairs stay interleaved)
-        int halfW = width / 2, halfH = height / 2, chroma = width * height;
-        int halfWOut = wOut / 2, halfHOut = hOut / 2;
-        for (int cy = 0; cy < halfH; cy++) {
-            for (int cx = 0; cx < halfW; cx++) {
-                int srcIdx = chroma + (cy * halfW + cx) * 2;
-                int dstX = clockwise ? (halfH - 1 - cy) : cy;
-                int dstY = clockwise ? cx : (halfW - 1 - cx);
-                int dstIdx = chroma + (dstY * halfWOut + dstX) * 2;
-                out[dstIdx] = data[srcIdx];       // V
-                out[dstIdx + 1] = data[srcIdx + 1]; // U
-            }
-        }
-        return out;
-    }
-
-    /** Rotate NV21 180° (flip both axes). */
-    private static byte[] rotateNv21HalfTurn(byte[] data, int width, int height) {
-        byte[] out = new byte[data.length];
-        int ySize = width * height;
-        for (int i = 0; i < ySize; i++) {
-            out[ySize - 1 - i] = data[i];
-        }
-        int chroma = ySize;
-        int pairs = ySize / 4;
-        for (int p = 0; p < pairs; p++) {
-            out[chroma + (pairs - 1 - p) * 2] = data[chroma + p * 2];
-            out[chroma + (pairs - 1 - p) * 2 + 1] = data[chroma + p * 2 + 1];
-        }
-        return out;
-    }
-
-    /** Horizontal mirror (selfie view) of an NV21 frame. */
-    private static byte[] mirrorNv21(byte[] data, int width, int height) {
-        byte[] out = new byte[data.length];
-        for (int y = 0; y < height; y++) {
-            for (int x = 0; x < width; x++) {
-                out[y * width + (width - 1 - x)] = data[y * width + x];
-            }
-        }
-        int halfW = width / 2, halfH = height / 2, chroma = width * height;
-        for (int cy = 0; cy < halfH; cy++) {
-            for (int cx = 0; cx < halfW; cx++) {
-                int srcIdx = chroma + (cy * halfW + cx) * 2;
-                int dstIdx = chroma + (cy * halfW + (halfW - 1 - cx)) * 2;
-                out[dstIdx] = data[srcIdx];
-                out[dstIdx + 1] = data[srcIdx + 1];
-            }
-        }
-        return out;
-    }
-
-    private byte[] yuv420ToNv21(ImageProxy image) {
-        try {
-            int width = image.getWidth();
-            int height = image.getHeight();
-            int ySize = width * height;
-            byte[] nv21 = new byte[ySize + 2 * (ySize / 4)];
-
-            ImageProxy.PlaneProxy[] planes = image.getPlanes();
-            // ── Y plane ──
-            ByteBuffer yBuf = planes[0].getBuffer();
-            int yRowStride = planes[0].getRowStride();
-            int yPixStride = planes[0].getPixelStride();
-            int pos = 0;
-            if (yRowStride == width && yPixStride == 1) {
-                yBuf.rewind();
-                yBuf.get(nv21, 0, ySize);
-                pos = ySize;
-            } else {
-                for (int row = 0; row < height; row++) {
-                    for (int col = 0; col < width; col++) {
-                        nv21[pos++] = yBuf.get(row * yRowStride + col * yPixStride);
-                    }
-                }
-            }
-
-            // ── VU interleaved (NV21 = Y + V,U pairs; plane 1 = U/Cb, plane 2 = V/Cr) ──
-            ByteBuffer uBuf = planes[1].getBuffer();
-            ByteBuffer vBuf = planes[2].getBuffer();
-            int uRowStride = planes[1].getRowStride();
-            int uPixStride = planes[1].getPixelStride();
-            int vRowStride = planes[2].getRowStride();
-            int vPixStride = planes[2].getPixelStride();
-            int halfW = width / 2;
-            int halfH = height / 2;
-            for (int row = 0; row < halfH; row++) {
-                for (int col = 0; col < halfW; col++) {
-                    nv21[pos++] = vBuf.get(row * vRowStride + col * vPixStride);
-                    nv21[pos++] = uBuf.get(row * uRowStride + col * uPixStride);
-                }
-            }
-            return nv21;
-        } catch (Exception e) {
-            Log.w("BG_SERVICE", "yuv420ToNv21: " + e.getMessage());
-            return null;
-        }
-    }
-
-    /**
-     * Camera websocket fallback frame (one-shot snapshot path): JPEG-compress on
-     * a worker thread and emit a 'camera-frame' Socket.IO event to the parent.
-     */
-    private void emitCameraFrame(Bitmap bitmap, String type) {
-        if (bitmap == null) return;
-        final String frameType = type != null ? type : "front_camera";
-        new Thread(() -> {
-            Bitmap toSend = bitmap;
-            try {
-                int maxEdge = 720;
-                int w = toSend.getWidth(), h = toSend.getHeight();
-                int longEdge = Math.max(w, h);
-                if (longEdge > maxEdge) {
-                    float scale = (float) maxEdge / (float) longEdge;
-                    Bitmap scaled = Bitmap.createScaledBitmap(toSend, Math.round(w * scale), Math.round(h * scale), true);
-                    if (scaled != toSend) toSend.recycle();
-                    toSend = scaled;
-                }
-                ByteArrayOutputStream baos = new ByteArrayOutputStream();
-                toSend.compress(Bitmap.CompressFormat.JPEG, 70, baos);
-                String b64 = Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP);
-                if (mSocket != null && mSocket.connected()) {
-                    org.json.JSONObject payload = new org.json.JSONObject();
-                    payload.put("target", deviceId);
-                    payload.put("device_id", deviceId);
-                    payload.put("type", frameType);
-                    payload.put("ts", System.currentTimeMillis());
-                    payload.put("jpeg", b64);
-                    mSocket.emit("camera-frame", payload);
-                    Log.d("BG_SERVICE", "camera-frame emitted bytes=" + baos.size());
-                } else {
-                    Log.w("BG_SERVICE", "camera-frame skipped: socket not connected");
-                }
-            } catch (Exception e) {
-                Log.e("BG_SERVICE", "emitCameraFrame: " + e.getMessage());
-            } finally {
-                if (toSend != null && !toSend.isRecycled()) toSend.recycle();
-            }
-        }, "camera-frame-emit").start();
-    }
+    // ── Camera websocket fallback (startCameraFallbackStream / stopCameraFallbackStream /
+    //    emitCameraFrame / YUV-to-JPEG helpers) removed: live camera is WebRTC P2P only. ──
 
     private void stopCamera() {
         if (cameraProvider != null) {
