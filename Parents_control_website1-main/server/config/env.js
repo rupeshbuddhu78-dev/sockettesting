@@ -9,6 +9,21 @@ function getEnv(key, fallback) {
     return '';
 }
 
+/**
+ * jwt.sign() crashes the whole login flow when expiresIn is malformed
+ * (e.g. "7d" with quotes, a stray space, or "undefined"). Accept only
+ * plain seconds ("3600") or a valid timespan ("15m", "20h", "7d", "1w", "1y");
+ * anything else falls back to a safe default.
+ */
+function safeJwtExpiry(raw, fallback) {
+    if (raw === undefined || raw === null) return fallback;
+    const val = String(raw).trim();
+    if (/^\d+$/.test(val)) return Number(val);
+    if (/^\d+(ms|s|m|h|d|w|y)$/i.test(val)) return val.toLowerCase();
+    console.warn('[env] Invalid JWT expiry value', JSON.stringify(String(raw)), '— using fallback', fallback);
+    return fallback;
+}
+
 function isProduction() {
     return process.env.NODE_ENV === 'production';
 }
@@ -32,7 +47,7 @@ module.exports = {
     // JWT
     JWT_SECRET: getEnv('JWT_SECRET', ''),
     JWT_REFRESH_SECRET: getEnv('JWT_REFRESH_SECRET', ''),
-    JWT_ACCESS_EXPIRY: getEnv('JWT_ACCESS_EXPIRY', '7d'),
+    JWT_ACCESS_EXPIRY: safeJwtExpiry(getEnv('JWT_ACCESS_EXPIRY', ''), '7d'),
     JWT_REFRESH_EXPIRY_DAYS: parseInt(getEnv('JWT_REFRESH_EXPIRY_DAYS', '30'), 10),
 
     // Admin seed
