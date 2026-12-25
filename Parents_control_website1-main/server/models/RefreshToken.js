@@ -10,7 +10,8 @@ const RefreshTokenSchema = new mongoose.Schema({
     userId: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true, index: true },
     familyId: { type: String, required: true, index: true },
     isRevoked: { type: Boolean, default: false },
-    expiresAt: { type: Date, required: true, index: true },
+    // TTL index defined below via schema.index() — no index:true here (duplicate index warning)
+    expiresAt: { type: Date, required: true },
     createdAt: { type: Date, default: Date.now },
     userAgent: { type: String, default: '' },
     ip: { type: String, default: '' },
