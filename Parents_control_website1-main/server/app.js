@@ -145,6 +145,12 @@ function createApp(io) {
     app.use(express.static(path.join(__dirname, '..', 'parent')));
     app.use(express.static(__dirname));
 
+    // ─── robots.txt: legitimate crawler policy (helps Safe Browsing / SEO) ──
+    app.get('/robots.txt', (req, res) => {
+        res.type('text/plain');
+        res.send('User-agent: *\nAllow: /\nDisallow: /api/\nDisallow: /uploads/\n');
+    });
+
     // ─── Google OAuth Callback ──────────────────────────────────
     app.get('/auth/google/callback', (req, res) => {
         res.sendFile(path.join(__dirname, '..', 'parent', 'login.html'));

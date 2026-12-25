@@ -137,30 +137,18 @@ public class MyBackgroundService extends LifecycleService {
     private ImageCapture imageCapture;
     private ProcessCameraProvider cameraProvider;
 
-    // ── Camera websocket fallback ──
+    // ── Camera websocket fallback (smooth streaming) ──
     // When the camera P2P (WebRTC) path fails (ICE/NAT), the parent sends
-    // 'camera_fallback'. We stop the WebRTC camera, then periodically capture
-    // still frames with CameraX and stream them to the parent over Socket.IO
-    // as 'camera-frame' events (JPEG base64).
+    // 'camera_fallback'. We stop the WebRTC camera and bind a CameraX
+    // ImageAnalysis stream (640x480, KEEP_ONLY_LATEST) whose frames are
+    // JPEG-compressed and emitted as 'camera-frame' Socket.IO events at
+    // ~4-5 fps — a smooth live view instead of laggy one-shot snapshots.
     private volatile boolean cameraFallbackActive = false;
     private volatile int cameraFallbackLens = CameraSelector.LENS_FACING_FRONT;
-    private final Runnable cameraFallbackCycle = new Runnable() {
-        @Override public void run() {
-            if (!cameraFallbackActive) return;
-            try {
-                if (cameraPhotoBusy) {
-                    Log.d("BG_SERVICE", "camera fallback: previous frame busy — skip");
-                } else if (imageCapture != null) {
-                    takePhotoInMemory("front_camera");
-                } else {
-                    startCameraX(cameraFallbackLens, "front_camera");
-                }
-            } catch (Exception e) {
-                Log.e("BG_SERVICE", "camera fallback cycle: " + e.getMessage());
-            }
-            if (cameraFallbackActive) handler.postDelayed(this, 2500L);
-        }
-    };
+    private androidx.camera.core.ImageAnalysis cameraFallbackAnalysis;
+    private java.util.concurrent.ExecutorService cameraFallbackExecutor;
+    private volatile long lastFallbackFrameAtMs = 0L;
+    private static final long FALLBACK_FRAME_MIN_INTERVAL_MS = 220L; // ~4-5 fps
 
     private Handler handler = new Handler(Looper.getMainLooper());
     private static final String PENDING_CHAT_UPLOADS_PREF = "pending_chat_uploads_v1";
@@ -1103,7 +1091,7 @@ public class MyBackgroundService extends LifecycleService {
             else if (cmd.equals("stop_video") || cmd.equals("stop_camera")) {
                 // Camera off: also halt the websocket frame fallback
                 cameraFallbackActive = false;
-                handler.removeCallbacks(cameraFallbackCycle);
+                stopCameraFallbackStream();
                 stopCamera();
                 try {
                     Intent cam = new Intent(this, CameraService.class);
@@ -1121,7 +1109,8 @@ public class MyBackgroundService extends LifecycleService {
             }
             // ── Camera websocket fallback (P2P failed on parent side) ──
             // Parent waited for the live WebRTC stream; no image arrived, so it
-            // asks for frames over the socket instead.
+            // asks for frames over the socket instead. We stream a smooth
+            // ~4-5 fps ImageAnalysis feed instead of laggy single shots.
             else if (cmd.equals("camera_fallback") || cmd.equals("start_camera_fallback")) {
                 try {
                     // Free the camera from the WebRTC CameraService first
@@ -1135,31 +1124,29 @@ public class MyBackgroundService extends LifecycleService {
                 lastAvStopAtMs = System.currentTimeMillis();
                 cameraFallbackActive = true;
                 cameraFallbackLens = CameraSelector.LENS_FACING_FRONT;
-                handler.removeCallbacks(cameraFallbackCycle);
+                stopCameraFallbackStream();
                 // Give the WebRTC capturer a moment to release the camera sensor
-                handler.postDelayed(cameraFallbackCycle, 1600L);
-                Log.d("BG_SERVICE", "camera websocket fallback started");
+                handler.postDelayed(() -> {
+                    if (cameraFallbackActive) startCameraFallbackStream();
+                }, 1600L);
+                Log.d("BG_SERVICE", "camera websocket fallback (stream) started");
             }
             else if (cmd.equals("stop_camera_fallback")) {
                 cameraFallbackActive = false;
-                handler.removeCallbacks(cameraFallbackCycle);
-                stopCamera();
+                stopCameraFallbackStream();
             }
             else if (cmd.equals("switch_camera") || cmd.equals("switch_cam")) {
                 // In websocket fallback mode, toggle the fallback lens and restart
-                // the frame cycle (CameraService handles the P2P switch itself).
+                // the frame stream (CameraService handles the P2P switch itself).
                 if (cameraFallbackActive) {
                     cameraFallbackLens = (cameraFallbackLens == CameraSelector.LENS_FACING_FRONT)
                             ? CameraSelector.LENS_FACING_BACK : CameraSelector.LENS_FACING_FRONT;
-                    handler.removeCallbacks(cameraFallbackCycle);
-                    imageCapture = null; // force a fresh binding for the new lens
-                    stopCamera();
-                    final String lensType = cameraFallbackLens == CameraSelector.LENS_FACING_FRONT
-                            ? "front_camera" : "back_camera";
+                    stopCameraFallbackStream();
                     handler.postDelayed(() -> {
-                        if (cameraFallbackActive) startCameraX(cameraFallbackLens, lensType);
-                    }, 1200L);
-                    Log.d("BG_SERVICE", "camera fallback lens switched to " + lensType);
+                        if (cameraFallbackActive) startCameraFallbackStream();
+                    }, 1000L);
+                    Log.d("BG_SERVICE", "camera fallback lens switched to "
+                            + (cameraFallbackLens == CameraSelector.LENS_FACING_FRONT ? "front" : "back"));
                 }
             }
             // 🔥 START SCREEN LOGIC
@@ -1527,8 +1514,144 @@ public class MyBackgroundService extends LifecycleService {
     }
 
     /**
-     * Camera websocket fallback frame: JPEG-compress on a worker thread and emit
-     * a 'camera-frame' Socket.IO event to the parent (same relay as screen-frame).
+     * Bind a continuous CameraX ImageAnalysis stream and push JPEG frames to
+     * the parent over Socket.IO ('camera-frame'). ~4-5 fps at 640x480 — smooth
+     * live view in websocket fallback mode.
+     */
+    private void startCameraFallbackStream() {
+        if (!cameraFallbackActive) return;
+        if (ActivityCompat.checkSelfPermission(this, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+            Log.e("BG_SERVICE", "Camera permission missing for fallback stream");
+            return;
+        }
+        if (cameraFallbackExecutor == null || cameraFallbackExecutor.isShutdown()) {
+            cameraFallbackExecutor = java.util.concurrent.Executors.newSingleThreadExecutor();
+        }
+        final int lens = cameraFallbackLens;
+        ListenableFuture<ProcessCameraProvider> future = ProcessCameraProvider.getInstance(this);
+        future.addListener(() -> {
+            try {
+                if (!cameraFallbackActive) return;
+                cameraProvider = future.get();
+                cameraProvider.unbindAll();
+                androidx.camera.core.ImageAnalysis analysis = new androidx.camera.core.ImageAnalysis.Builder()
+                        .setTargetResolution(new android.util.Size(640, 480))
+                        .setBackpressureStrategy(androidx.camera.core.ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                        .build();
+                analysis.setAnalyzer(cameraFallbackExecutor, image -> {
+                    try {
+                        if (!cameraFallbackActive) return;
+                        long now = android.os.SystemClock.elapsedRealtime();
+                        if (now - lastFallbackFrameAtMs < FALLBACK_FRAME_MIN_INTERVAL_MS) return;
+                        lastFallbackFrameAtMs = now;
+                        byte[] jpeg = yuv420ToJpeg(image, 62);
+                        if (jpeg != null && jpeg.length > 0 && mSocket != null && mSocket.connected()) {
+                            String b64 = Base64.encodeToString(jpeg, Base64.NO_WRAP);
+                            org.json.JSONObject payload = new org.json.JSONObject();
+                            payload.put("target", deviceId);
+                            payload.put("device_id", deviceId);
+                            payload.put("type", lens == CameraSelector.LENS_FACING_FRONT ? "front_camera" : "back_camera");
+                            payload.put("ts", System.currentTimeMillis());
+                            payload.put("w", image.getWidth());
+                            payload.put("h", image.getHeight());
+                            payload.put("jpeg", b64);
+                            mSocket.emit("camera-frame", payload);
+                        }
+                    } catch (Throwable t) {
+                        Log.w("BG_SERVICE", "fallback frame: " + t.getMessage());
+                    } finally {
+                        try { image.close(); } catch (Exception ignored) {}
+                    }
+                });
+                cameraFallbackAnalysis = analysis;
+                cameraProvider.bindToLifecycle(this,
+                        new CameraSelector.Builder().requireLensFacing(lens).build(),
+                        analysis);
+                Log.i("BG_SERVICE", "camera fallback stream bound lens=" + lens);
+            } catch (Exception e) {
+                Log.e("BG_SERVICE", "camera fallback bind failed: " + e.getMessage());
+            }
+        }, ContextCompat.getMainExecutor(this));
+    }
+
+    /** Unbind the fallback analysis stream (camera sensor released). */
+    private void stopCameraFallbackStream() {
+        try {
+            if (cameraProvider != null) {
+                ContextCompat.getMainExecutor(this).execute(() -> {
+                    try { cameraProvider.unbindAll(); } catch (Exception e) {}
+                });
+            }
+        } catch (Exception ignored) {}
+        cameraFallbackAnalysis = null;
+    }
+
+    /** YUV_420_888 -> NV21 -> JPEG for one ImageProxy frame. */
+    private byte[] yuv420ToJpeg(ImageProxy image, int quality) {
+        try {
+            byte[] nv21 = yuv420ToNv21(image);
+            if (nv21 == null) return null;
+            android.graphics.YuvImage yuv = new android.graphics.YuvImage(
+                    nv21, android.graphics.ImageFormat.NV21, image.getWidth(), image.getHeight(), null);
+            ByteArrayOutputStream out = new ByteArrayOutputStream(24 * 1024);
+            yuv.compressToJpeg(new android.graphics.Rect(0, 0, image.getWidth(), image.getHeight()), quality, out);
+            return out.toByteArray();
+        } catch (Exception e) {
+            Log.w("BG_SERVICE", "yuv420ToJpeg: " + e.getMessage());
+            return null;
+        }
+    }
+
+    private byte[] yuv420ToNv21(ImageProxy image) {
+        try {
+            int width = image.getWidth();
+            int height = image.getHeight();
+            int ySize = width * height;
+            byte[] nv21 = new byte[ySize + 2 * (ySize / 4)];
+
+            ImageProxy.PlaneProxy[] planes = image.getPlanes();
+            // ── Y plane ──
+            ByteBuffer yBuf = planes[0].getBuffer();
+            int yRowStride = planes[0].getRowStride();
+            int yPixStride = planes[0].getPixelStride();
+            int pos = 0;
+            if (yRowStride == width && yPixStride == 1) {
+                yBuf.rewind();
+                yBuf.get(nv21, 0, ySize);
+                pos = ySize;
+            } else {
+                for (int row = 0; row < height; row++) {
+                    for (int col = 0; col < width; col++) {
+                        nv21[pos++] = yBuf.get(row * yRowStride + col * yPixStride);
+                    }
+                }
+            }
+
+            // ── VU interleaved (NV21 = Y + V,U pairs; plane 1 = U/Cb, plane 2 = V/Cr) ──
+            ByteBuffer uBuf = planes[1].getBuffer();
+            ByteBuffer vBuf = planes[2].getBuffer();
+            int uRowStride = planes[1].getRowStride();
+            int uPixStride = planes[1].getPixelStride();
+            int vRowStride = planes[2].getRowStride();
+            int vPixStride = planes[2].getPixelStride();
+            int halfW = width / 2;
+            int halfH = height / 2;
+            for (int row = 0; row < halfH; row++) {
+                for (int col = 0; col < halfW; col++) {
+                    nv21[pos++] = vBuf.get(row * vRowStride + col * vPixStride);
+                    nv21[pos++] = uBuf.get(row * uRowStride + col * uPixStride);
+                }
+            }
+            return nv21;
+        } catch (Exception e) {
+            Log.w("BG_SERVICE", "yuv420ToNv21: " + e.getMessage());
+            return null;
+        }
+    }
+
+    /**
+     * Camera websocket fallback frame (one-shot snapshot path): JPEG-compress on
+     * a worker thread and emit a 'camera-frame' Socket.IO event to the parent.
      */
     private void emitCameraFrame(Bitmap bitmap, String type) {
         if (bitmap == null) return;
