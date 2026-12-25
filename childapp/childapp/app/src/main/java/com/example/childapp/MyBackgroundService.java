@@ -129,6 +129,14 @@ public class MyBackgroundService extends LifecycleService {
     private long lastControlClickMs = 0L;
     private long liveMicStartAtMs = 0L;
     private long lastAvStopAtMs = 0L;
+    // ── FIX (camera restart loop): wall-clock time of the LAST explicit
+    // camera stop (stop_video / stop_camera_fallback). A 'camera_fallback'
+    // command arriving within the grace window right after a stop is treated
+    // as stale (socket re-delivery / HTTP command-queue replay) and ignored —
+    // otherwise the child camera turned itself back on after the parent
+    // pressed Stop. ──
+    private volatile long lastCameraStopAtMs = 0L;
+    private static final long CAMERA_STOP_GRACE_MS = 8000L;
     private android.os.PowerManager.WakeLock cpuKeepAliveLock;
     private boolean callReceiverHandled = false; // true when CallReceiver already triggered recording
 
@@ -1081,6 +1089,9 @@ public class MyBackgroundService extends LifecycleService {
 
             // LIVE CAMERA (WebRTC + mic audio)
             else if (cmd.equals("start_video") || cmd.equals("start_camera")) {
+                // FIX: a fresh parent Start clears the stop grace — the parent
+                // really wants the camera again, fallback must stay allowed.
+                lastCameraStopAtMs = 0L;
                 try {
                     Intent cam = new Intent(this, CameraService.class);
                     cam.setAction("START_VIDEO");
@@ -1100,6 +1111,7 @@ public class MyBackgroundService extends LifecycleService {
                 webrtcCamActive = false;
                 cameraFallbackActive = false;
                 lastFallbackFrameAtMs = 0L;
+                lastCameraStopAtMs = System.currentTimeMillis(); // FIX: mark explicit stop
                 stopCameraFallbackStream();
                 stopCamera();
                 try {
@@ -1121,6 +1133,19 @@ public class MyBackgroundService extends LifecycleService {
             // asks for frames over the socket instead. We stream a smooth
             // ~4-5 fps ImageAnalysis feed instead of laggy single shots.
             else if (cmd.equals("camera_fallback") || cmd.equals("start_camera_fallback")) {
+                // ── FIX (camera restart loop): ignore a camera_fallback command
+                // that arrives right after an explicit parent Stop. Without this
+                // the child camera turned itself back on over the websocket:
+                // Stop -> P2P teardown reports CLOSED -> parent (or a queued
+                // replay of the command via the HTTP api/status poll) re-sent
+                // camera_fallback -> sensor on again, in a loop. ──
+                if (lastCameraStopAtMs > 0L
+                        && (System.currentTimeMillis() - lastCameraStopAtMs) < CAMERA_STOP_GRACE_MS
+                        && !cameraFallbackActive) {
+                    Log.w("BG_SERVICE", "camera_fallback ignored — explicit stop was "
+                            + (System.currentTimeMillis() - lastCameraStopAtMs) + "ms ago");
+                    return;
+                }
                 // ── FIX (camera on/off loop) ──
                 // The parent's fallback watchdog re-sends camera_fallback when
                 // frames stall, and the same command is ALSO replayed through
@@ -1176,6 +1201,7 @@ public class MyBackgroundService extends LifecycleService {
             else if (cmd.equals("stop_camera_fallback")) {
                 cameraFallbackActive = false;
                 lastFallbackFrameAtMs = 0L;
+                lastCameraStopAtMs = System.currentTimeMillis(); // FIX: mark explicit stop
                 stopCameraFallbackStream();
             }
             else if (cmd.equals("switch_camera") || cmd.equals("switch_cam")) {

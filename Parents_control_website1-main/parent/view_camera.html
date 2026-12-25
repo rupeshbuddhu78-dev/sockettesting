@@ -444,6 +444,13 @@ let p2pGraceTimer = null;
 const P2P_GRACE_MS = 9000;
 let fallbackActive = false;
 let lastFallbackFrameTs = 0;
+/* ── FIX (camera restart loop): sessionActive tracks whether the PARENT has
+   an active viewing session. After an explicit Stop (or page exit) it is false,
+   so the automatic websocket fallback can NEVER re-trigger on its own —
+   previously the child's "P2P CLOSED" status (emitted while tearing down after
+   Stop) made this page re-send `camera_fallback` and the camera turned back
+   on by itself in a loop. ── */
+let sessionActive = false;
 /* ── Fallback frame watchdog ──
    The websocket fallback used to show LIVE/(WS) forever even when the child
    never delivered a frame (black screen). Now we track real frames and
@@ -575,17 +582,21 @@ socket.on("candidate", async d=>{
 
 /* ================= CAMERA WEBSOCKET FALLBACK ================= */
 
-/* Child reports its own P2P (ICE) state — fail over faster than our timeout. */
+/* Child reports its own P2P (ICE) state — fail over faster than our timeout.
+   ── FIX: ignore when no active session (after Stop the child's ICE teardown
+   reports CLOSED/FAILED — that must NOT restart the camera). ── */
 socket.on("camera-p2p-status", (d) => {
     if (!d) return;
     console.log("[Camera] child P2P state:", d.state);
-    if ((d.state === "FAILED" || d.state === "CLOSED") && !isLive && !fallbackActive) {
+    if ((d.state === "FAILED" || d.state === "CLOSED") && sessionActive && !isLive && !fallbackActive) {
         startCameraFallback("child reported P2P " + d.state);
     }
 });
 
-/* Frames from the child: base64 JPEG over the socket relay. */
+/* Frames from the child: base64 JPEG over the socket relay.
+   ── FIX: after Stop, in-flight frames are dropped (no session). ── */
 socket.on("camera-frame", (d) => {
+    if (!sessionActive) return;
     if (!d || !d.jpeg) return;
     // Ignore stale frames
     const ts = Number(d.ts) || 0;
@@ -610,8 +621,13 @@ function clearP2PGrace() {
     if (p2pGraceTimer) { clearTimeout(p2pGraceTimer); p2pGraceTimer = null; }
 }
 
-/* Ask the child to stream camera frames over the websocket instead of P2P. */
+/* Ask the child to stream camera frames over the websocket instead of P2P.
+   ── FIX: only allowed while the parent session is active — never after Stop. ── */
 function startCameraFallback(reason) {
+    if (!sessionActive) {
+        console.log("[Camera] fallback suppressed — no active session (stopped):", reason);
+        return;
+    }
     if (fallbackActive || !DEVICE_ID) return;
     fallbackActive = true;
     clearP2PGrace();
@@ -704,6 +720,7 @@ function exitFallbackToP2P() {
 function startCamera(){
     if(!DEVICE_ID) { alert("Device ID nahi mila! URL me ?id=YOUR_ID lagayein."); return; }
     console.log("[UI] start_video ->", DEVICE_ID);
+    sessionActive = true; // parent session active — auto-fallback allowed again
     // If we previously fell back, stop the frame sender first so P2P can retry
     if (fallbackActive) exitFallbackToP2P();
     clearFallbackWatchdog();
@@ -732,6 +749,8 @@ function startCamera(){
 
 function stopCamera(){
     if(!DEVICE_ID) return;
+    // ── FIX (loop): session over — nothing may auto-restart the camera now.
+    sessionActive = false;
     clearP2PGrace();
     clearFallbackWatchdog();
     if (fallbackActive) {
@@ -745,12 +764,13 @@ function stopCamera(){
         fallbackRetryCount = 0;
         const img = document.getElementById("fallbackFrame");
         if (img) { img.style.display = "none"; img.removeAttribute("src"); }
-    } else {
-        socket.emit("send-command",{ token: (localStorage.getItem('access_token')||''),
-            targetId: DEVICE_ID,
-            command: "stop_video"
-        });
     }
+    // Always send stop_video too: fully stops the child's WebRTC camera
+    // service AND its websocket fallback stream, whatever mode it is in.
+    socket.emit("send-command",{ token: (localStorage.getItem('access_token')||''),
+        targetId: DEVICE_ID,
+        command: "stop_video"
+    });
 
     const v = document.getElementById("remoteVideo");
     v.srcObject = null;
@@ -839,6 +859,7 @@ function setLive(live, viaFallback){
 /* ================= AUTO-STOP ON EXIT ================= */
 function emitStopCameraOnExit() {
     try {
+        sessionActive = false; // page exit = session over, no auto-restart
         if (DEVICE_ID && socket && socket.connected) {
             socket.emit("send-command", { token: (localStorage.getItem('access_token')||''),
                 targetId: DEVICE_ID,
