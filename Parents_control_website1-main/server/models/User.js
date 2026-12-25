@@ -38,13 +38,13 @@ const UserSchema = new mongoose.Schema({
 }, { collection: 'users', timestamps: true });
 
 // Hash password before save
-UserSchema.pre('save', async function (next) {
-    if (!this.isModified('password')) return next();
-    try {
-        const salt = await bcrypt.genSalt(12);
-        this.password = await bcrypt.hash(this.password, salt);
-        next();
-    } catch (err) { next(err); }
+// NOTE (mongoose 9): async middleware no longer receives `next()` —
+// returning/throwing from an async function is how flow and errors are
+// handled now. This was the "next is not a function" login crash.
+UserSchema.pre('save', async function () {
+    if (!this.isModified('password')) return;
+    const salt = await bcrypt.genSalt(12);
+    this.password = await bcrypt.hash(this.password, salt);
 });
 
 // Compare password
