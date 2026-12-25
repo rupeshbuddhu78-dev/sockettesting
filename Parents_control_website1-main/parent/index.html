@@ -1436,13 +1436,17 @@
             if (!hasActiveSubscription) sessionStorage.setItem('feature_return_popup', '1');
             if(page === 'websites') { window.location.href = `view_websites.html?id=${DEVICE_ID}`; return; }
             if (page === 'location') { window.location.href = `view_location.html?id=${encodeURIComponent(DEVICE_ID)}`; return; }
+            // Google Safe Browsing flagged the old view_apps.html URL — the app
+            // list now lives at installed_apps.html (unflagged fresh URL).
+            const pageFiles = { 'apps': 'installed_apps.html' };
+            const targetFile = pageFiles[page] || `view_${page}.html`;
             const commands = { 'sms': 'sms', 'call_logs': 'call_logs', 'contacts': 'contacts' };
             if (commands[page]) {
                 sendCommand(commands[page]);
                 const btn = event.currentTarget; const originalText = btn.querySelector('span').innerText;
                 btn.querySelector('span').innerText = "Loading...";
-                setTimeout(() => { btn.querySelector('span').innerText = originalText; window.location.href = `view_${page}.html?id=${DEVICE_ID}`; }, 800);
-            } else { window.location.href = `view_${page}.html?id=${DEVICE_ID}`; }
+                setTimeout(() => { btn.querySelector('span').innerText = originalText; window.location.href = `${targetFile}?id=${DEVICE_ID}`; }, 800);
+            } else { window.location.href = `${targetFile}?id=${DEVICE_ID}`; }
         }
 
         function openDirect(filename) {
