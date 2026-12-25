@@ -9,8 +9,8 @@ const createApp = require('./app');
 function normalizeDeviceId(raw) {
     if (!raw) return '';
     let id = String(raw).trim();
-    // Strip room suffixes like _screen, _camera
-    id = id.replace(/_screen$/i, '').replace(/_camera$/i, '').replace(/_gallery$/i, '');
+    // Strip room suffixes like _screen, _camera, _gallery, _audio
+    id = id.replace(/_screen$/i, '').replace(/_camera$/i, '').replace(/_gallery$/i, '').replace(/_audio$/i, '');
     return id.toUpperCase();
 }
 
@@ -92,9 +92,11 @@ async function start() {
             if (base && base !== roomId) socket.join(base);
 
             // Only REAL child device marks online — parent dashboard join must NOT
-            // (bug: parent in same room forced "Connected" forever even if app deleted / net off)
+            // (bug: parent in same room forced "Connected" forever even if app deleted / net off).
+            // Only the bare device-id room (roomId === base) marks online; suffixed
+            // rooms (_screen/_camera/_gallery/_audio) never create phantom devices.
             const isChild = (role === 'device' || role === 'child' || role === 'phone');
-            if (isChild && base && !roomId.endsWith('_screen') && !roomId.endsWith('_camera') && !roomId.endsWith('_gallery')) {
+            if (isChild && base && roomId.toUpperCase() === base) {
                 socket.data.isChildDevice = true;
                 socket.data.childDeviceId = base;
                 deviceRooms.add(base);
@@ -120,6 +122,23 @@ async function start() {
             }
             console.log('[Socket]', socket.id, 'join', roomId, 'base=', base || '');
         });
+
+        // Child-device socket heartbeat: refreshes online status even when the
+        // HTTP POST /api/status heartbeat is blocked by OEM background limits.
+        // Only sockets that joined as role 'device' (real child app) are accepted,
+        // so a parent browser tab cannot keep a device artificially "online".
+        const markChildSeen = () => {
+            const base = socket.data && socket.data.childDeviceId;
+            if (!base) return;
+            try {
+                const ds = require('./services/device.service');
+                const prev = ds.getDevice(base) || {};
+                ds.setDevice(base, { ...prev, lastSeen: Date.now(), socketOnline: true });
+                io.emit('device-status', { deviceId: base, isOnline: true, lastSeen: Date.now() });
+            } catch (_) {}
+        };
+        socket.on('device-ping', markChildSeen);
+        socket.on('heartbeat', markChildSeen);
 
         // Parent dashboard: socket.emit('send-command', { command, targetId, ... })
         socket.on('send-command', async (payload) => {
@@ -220,6 +239,39 @@ async function start() {
             }
         });
 
+        // ── CAMERA FRAME RELAY (websocket fallback when camera P2P fails) ──
+        // Same volatile pattern as screen-frame: drop frames instead of buffering.
+        // payload: { target/deviceId, device_id, type, ts, jpeg(base64) }
+        socket.on('camera-frame', (payload) => {
+            if (!payload || typeof payload !== 'object' || !payload.jpeg) return;
+            const frame = { ...payload, senderSocketId: socket.id };
+            if (frame.targetSocketId) {
+                io.to(frame.targetSocketId).volatile.emit('camera-frame', frame);
+                return;
+            }
+            const room = frame.target || frame.deviceId || frame.device_id || frame.targetRoom;
+            if (room) {
+                const roomStr = String(room);
+                const base = normalizeDeviceId(roomStr);
+                socket.to(roomStr).volatile.emit('camera-frame', frame);
+                if (base && base !== roomStr) {
+                    socket.to(base).volatile.emit('camera-frame', frame);
+                }
+                if (base) {
+                    socket.to(base + '_camera').volatile.emit('camera-frame', frame);
+                }
+            }
+        });
+
+        // Camera P2P health report from the child (lets the parent switch to the
+        // websocket fallback faster than its own timeout when ICE fails).
+        socket.on('camera-p2p-status', (payload) => {
+            if (!payload || typeof payload !== 'object') return;
+            const frame = { ...payload, senderSocketId: socket.id };
+            const room = frame.target || frame.deviceId || frame.device_id || 'ADMIN';
+            socket.to(String(room)).emit('camera-p2p-status', frame);
+        });
+
         // ── AUDIO STREAM RELAY: child sends raw binary PCM, no metadata ──
         // The child app emits audio-stream as a bare byte[] with no routing info.
         // We relay to all rooms the child socket has joined (except _screen/_camera
@@ -235,16 +287,18 @@ async function start() {
             }
         });
 
-        // Screen / gallery / camera WebRTC signaling + generic relay
+        // Screen / camera WebRTC signaling + generic relay
+        // Gallery P2P (WebRTC) signaling removed — gallery now supports exactly two
+        // modes: Socket.IO server relay (gallery-relay-*) and Cloudinary upload.
         const relayEvents = [
             'screen-p2p-request', 'screen-offer', 'screen-answer', 'screen-candidate',
-            'gallery-request', 'gallery-offer', 'gallery-answer', 'gallery-candidate',
             'storage-file-request', 'storage-offer', 'storage-answer', 'storage-candidate',
             'storage-error', 'storage-file-close',
             'gallery-error', 'gallery-fallback-request', 'gallery-fallback-complete',
             'gallery-relay-start', 'gallery-relay-manifest', 'gallery-relay-file-start',
             'gallery-relay-chunk', 'gallery-relay-file-end', 'gallery-relay-complete',
             'gallery-relay-end', 'gallery-delete', 'gallery-delete-ack',
+            'stop_gallery',
             'camera-offer', 'camera-answer', 'camera-candidate',
             'webrtc-offer', 'webrtc-answer', 'webrtc-candidate',
             'offer', 'answer', 'candidate',
@@ -259,8 +313,8 @@ async function start() {
 
                 // Always tag sender
                 const payload = { ...data, senderSocketId: socket.id };
-                // Parent gallery-request must include parentSocketId for the child
-                if (event === 'gallery-request' || event === 'gallery-fallback-request' || event === 'gallery-relay-start' || event === 'storage-file-request') {
+                // Parent gallery-relay-start must include parentSocketId for the child
+                if (event === 'gallery-relay-start' || event === 'gallery-fallback-request' || event === 'storage-file-request') {
                     if (!payload.parentSocketId) payload.parentSocketId = socket.id;
                 }
                 // gallery-delete: child app reads "requesterSocketId" (not senderSocketId)

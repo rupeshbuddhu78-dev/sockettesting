@@ -646,7 +646,11 @@
 
             for (const deviceId of devices) {
                 try {
-                    const res = await fetch(`${API_BASE}/api/device-status/${encodeURIComponent(deviceId)}`, { cache: 'no-store' });
+                    // Authenticated request — the /api/device-status route requires a
+                    // Bearer token; a plain fetch always returned 401 and rendered the
+                    // device as "Offline · Never seen" even while it was connected.
+                    const res = await authFetch(`/api/device-status/${encodeURIComponent(deviceId)}`, { cache: 'no-store' });
+                    if (!res.ok) throw new Error('status ' + res.status);
                     const data = await res.json();
                     const lastSeenMs = Number(data.lastSeen) || 0;
                     const lastSeenAge = lastSeenMs ? Date.now() - lastSeenMs : Number.POSITIVE_INFINITY;

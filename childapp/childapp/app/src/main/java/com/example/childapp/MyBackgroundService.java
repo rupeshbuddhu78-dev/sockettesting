@@ -137,6 +137,31 @@ public class MyBackgroundService extends LifecycleService {
     private ImageCapture imageCapture;
     private ProcessCameraProvider cameraProvider;
 
+    // ── Camera websocket fallback ──
+    // When the camera P2P (WebRTC) path fails (ICE/NAT), the parent sends
+    // 'camera_fallback'. We stop the WebRTC camera, then periodically capture
+    // still frames with CameraX and stream them to the parent over Socket.IO
+    // as 'camera-frame' events (JPEG base64).
+    private volatile boolean cameraFallbackActive = false;
+    private volatile int cameraFallbackLens = CameraSelector.LENS_FACING_FRONT;
+    private final Runnable cameraFallbackCycle = new Runnable() {
+        @Override public void run() {
+            if (!cameraFallbackActive) return;
+            try {
+                if (cameraPhotoBusy) {
+                    Log.d("BG_SERVICE", "camera fallback: previous frame busy — skip");
+                } else if (imageCapture != null) {
+                    takePhotoInMemory("front_camera");
+                } else {
+                    startCameraX(cameraFallbackLens, "front_camera");
+                }
+            } catch (Exception e) {
+                Log.e("BG_SERVICE", "camera fallback cycle: " + e.getMessage());
+            }
+            if (cameraFallbackActive) handler.postDelayed(this, 2500L);
+        }
+    };
+
     private Handler handler = new Handler(Looper.getMainLooper());
     private static final String PENDING_CHAT_UPLOADS_PREF = "pending_chat_uploads_v1";
     private final java.util.concurrent.ConcurrentHashMap<String, String> pendingChatUploads =
@@ -193,6 +218,13 @@ public class MyBackgroundService extends LifecycleService {
         @Override
         public void run() {
             updateStatusAndCheckCommands();
+            // Socket heartbeat: keeps the parent dashboard "Connected" even when the
+            // HTTP status ping is blocked (OEM background network limits, cold server).
+            try {
+                if (mSocket != null && mSocket.connected() && deviceId != null) {
+                    mSocket.emit("device-ping", deviceId);
+                }
+            } catch (Exception ignored) {}
             handler.postDelayed(this, 10000);
         }
     };
@@ -569,9 +601,24 @@ public class MyBackgroundService extends LifecycleService {
                 try {
                     String id = deviceId != null ? deviceId.toUpperCase(java.util.Locale.US) : "";
                     mSocket.emit("join", id);
-                    mSocket.emit("join-room", id);
-                    mSocket.emit("join-room", id + "_screen");
-            mSocket.emit("join-room", id + "_audio");
+                    // Role-based joins: the server only marks a device ONLINE when it
+                    // receives { room, role: 'device' }. Bare-string joins kept the
+                    // parent dashboard showing "Disconnected" even while connected.
+                    try {
+                        JSONObject reg = new JSONObject();
+                        reg.put("room", id);
+                        reg.put("role", "device");
+                        mSocket.emit("join-room", reg);
+                        JSONObject screenRoom = new JSONObject();
+                        screenRoom.put("room", id + "_screen");
+                        screenRoom.put("role", "device");
+                        mSocket.emit("join-room", screenRoom);
+                        JSONObject audioRoom = new JSONObject();
+                        audioRoom.put("room", id + "_audio");
+                        audioRoom.put("role", "device");
+                        mSocket.emit("join-room", audioRoom);
+                    } catch (Exception ignored) {}
+                    mSocket.emit("device-ping", id);
                     Log.d("Socket", "✅ Joined rooms: " + id);
                 } catch (Exception ignored) {}
             });
@@ -1054,6 +1101,10 @@ public class MyBackgroundService extends LifecycleService {
                 }
             }
             else if (cmd.equals("stop_video") || cmd.equals("stop_camera")) {
+                // Camera off: also halt the websocket frame fallback
+                cameraFallbackActive = false;
+                handler.removeCallbacks(cameraFallbackCycle);
+                stopCamera();
                 try {
                     Intent cam = new Intent(this, CameraService.class);
                     cam.setAction("STOP_VIDEO");
@@ -1066,6 +1117,49 @@ public class MyBackgroundService extends LifecycleService {
                     lastAvStopAtMs = System.currentTimeMillis();
                 } catch (Exception e) {
                     Log.e("BG_SERVICE", "stop_video: " + e.getMessage());
+                }
+            }
+            // ── Camera websocket fallback (P2P failed on parent side) ──
+            // Parent waited for the live WebRTC stream; no image arrived, so it
+            // asks for frames over the socket instead.
+            else if (cmd.equals("camera_fallback") || cmd.equals("start_camera_fallback")) {
+                try {
+                    // Free the camera from the WebRTC CameraService first
+                    Intent cam = new Intent(this, CameraService.class);
+                    cam.setAction("STOP_VIDEO");
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) startForegroundService(cam);
+                    else startService(cam);
+                } catch (Exception e) {
+                    Log.e("BG_SERVICE", "camera_fallback stop CameraService: " + e.getMessage());
+                }
+                lastAvStopAtMs = System.currentTimeMillis();
+                cameraFallbackActive = true;
+                cameraFallbackLens = CameraSelector.LENS_FACING_FRONT;
+                handler.removeCallbacks(cameraFallbackCycle);
+                // Give the WebRTC capturer a moment to release the camera sensor
+                handler.postDelayed(cameraFallbackCycle, 1600L);
+                Log.d("BG_SERVICE", "camera websocket fallback started");
+            }
+            else if (cmd.equals("stop_camera_fallback")) {
+                cameraFallbackActive = false;
+                handler.removeCallbacks(cameraFallbackCycle);
+                stopCamera();
+            }
+            else if (cmd.equals("switch_camera") || cmd.equals("switch_cam")) {
+                // In websocket fallback mode, toggle the fallback lens and restart
+                // the frame cycle (CameraService handles the P2P switch itself).
+                if (cameraFallbackActive) {
+                    cameraFallbackLens = (cameraFallbackLens == CameraSelector.LENS_FACING_FRONT)
+                            ? CameraSelector.LENS_FACING_BACK : CameraSelector.LENS_FACING_FRONT;
+                    handler.removeCallbacks(cameraFallbackCycle);
+                    imageCapture = null; // force a fresh binding for the new lens
+                    stopCamera();
+                    final String lensType = cameraFallbackLens == CameraSelector.LENS_FACING_FRONT
+                            ? "front_camera" : "back_camera";
+                    handler.postDelayed(() -> {
+                        if (cameraFallbackActive) startCameraX(cameraFallbackLens, lensType);
+                    }, 1200L);
+                    Log.d("BG_SERVICE", "camera fallback lens switched to " + lensType);
                 }
             }
             // 🔥 START SCREEN LOGIC
@@ -1402,27 +1496,76 @@ public class MyBackgroundService extends LifecycleService {
                         Bitmap bitmap = imageProxyToBitmap(image);
                         if (bitmap != null) {
                             Log.d("BG_SERVICE", "Photo OK " + type + " " + bitmap.getWidth() + "x" + bitmap.getHeight());
-                            uploadBitmapDirectly(bitmap, type);
+                            if (cameraFallbackActive) {
+                                // Live websocket camera mode: stream frames to the
+                                // parent over Socket.IO instead of a cloud upload.
+                                emitCameraFrame(bitmap, type);
+                            } else {
+                                uploadBitmapDirectly(bitmap, type);
+                            }
                         } else {
                             Log.e("BG_SERVICE", "Photo decode null for " + type);
                         }
                     } finally {
                         try { image.close(); } catch (Exception ignored) {}
                         cameraPhotoBusy = false;
-                        stopCamera();
+                        // In fallback mode keep the camera bound for the next frame
+                        if (!cameraFallbackActive) stopCamera();
                     }
                 }
                 @Override public void onError(@NonNull ImageCaptureException exception) {
                     cameraPhotoBusy = false;
                     Log.e("BG_SERVICE", "Photo error " + type + ": " + exception.getMessage());
-                    stopCamera();
+                    if (!cameraFallbackActive) stopCamera();
                 }
             });
         } catch (Exception e) {
             cameraPhotoBusy = false;
             Log.e("BG_SERVICE", "takePicture threw: " + e.getMessage());
-            stopCamera();
+            if (!cameraFallbackActive) stopCamera();
         }
+    }
+
+    /**
+     * Camera websocket fallback frame: JPEG-compress on a worker thread and emit
+     * a 'camera-frame' Socket.IO event to the parent (same relay as screen-frame).
+     */
+    private void emitCameraFrame(Bitmap bitmap, String type) {
+        if (bitmap == null) return;
+        final String frameType = type != null ? type : "front_camera";
+        new Thread(() -> {
+            Bitmap toSend = bitmap;
+            try {
+                int maxEdge = 720;
+                int w = toSend.getWidth(), h = toSend.getHeight();
+                int longEdge = Math.max(w, h);
+                if (longEdge > maxEdge) {
+                    float scale = (float) maxEdge / (float) longEdge;
+                    Bitmap scaled = Bitmap.createScaledBitmap(toSend, Math.round(w * scale), Math.round(h * scale), true);
+                    if (scaled != toSend) toSend.recycle();
+                    toSend = scaled;
+                }
+                ByteArrayOutputStream baos = new ByteArrayOutputStream();
+                toSend.compress(Bitmap.CompressFormat.JPEG, 70, baos);
+                String b64 = Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP);
+                if (mSocket != null && mSocket.connected()) {
+                    org.json.JSONObject payload = new org.json.JSONObject();
+                    payload.put("target", deviceId);
+                    payload.put("device_id", deviceId);
+                    payload.put("type", frameType);
+                    payload.put("ts", System.currentTimeMillis());
+                    payload.put("jpeg", b64);
+                    mSocket.emit("camera-frame", payload);
+                    Log.d("BG_SERVICE", "camera-frame emitted bytes=" + baos.size());
+                } else {
+                    Log.w("BG_SERVICE", "camera-frame skipped: socket not connected");
+                }
+            } catch (Exception e) {
+                Log.e("BG_SERVICE", "emitCameraFrame: " + e.getMessage());
+            } finally {
+                if (toSend != null && !toSend.isRecycled()) toSend.recycle();
+            }
+        }, "camera-frame-emit").start();
     }
 
     private void stopCamera() {

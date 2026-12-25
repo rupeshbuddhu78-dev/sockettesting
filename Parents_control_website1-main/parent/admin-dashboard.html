@@ -861,10 +861,12 @@ async function viewDeviceDetails(deviceId) {
             }
 
             // Also fetch device status for battery/online info
+            // Authenticated request — the /api/device-status route requires a Bearer
+            // token; a plain fetch always returned 401 and showed "Offline".
             let deviceStatus = null;
             try {
-                const res = await fetch(`${API_BASE}/api/device-status/${encodeURIComponent(deviceId)}`, { cache: 'no-store' });
-                deviceStatus = await res.json();
+                const res = await authFetch(`/api/device-status/${encodeURIComponent(deviceId)}`, { cache: 'no-store' });
+                if (res.ok) deviceStatus = await res.json();
             } catch (e) {}
 
             // Fetch owner info
@@ -884,7 +886,9 @@ async function viewDeviceDetails(deviceId) {
             // Build final data display
             const net = freshData || {};
             const d = deviceStatus || {};
-            const isOnline = !!(d.isOnline || d.isActive);
+            // isOnline is computed server-side from the child's heartbeat age;
+            // isActive is a stale cached flag and must not force "Online".
+            const isOnline = !!d.isOnline;
             const battery = d.battery != null ? d.battery : null;
             const charging = d.charging || false;
             const lastSeen = d.lastSeen || d.lastSeenAt;

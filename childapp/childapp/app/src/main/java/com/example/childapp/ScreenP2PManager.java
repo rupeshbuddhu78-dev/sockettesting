@@ -142,8 +142,10 @@ public final class ScreenP2PManager {
             return false;
         }
         try {
-            // Back-pressure: drop if channel is congested (keep latest-frame semantics)
-            if (dc.bufferedAmount() > 96 * 1024) {
+            // Back-pressure: drop if channel is congested (keep latest-frame semantics).
+            // HD frames can be ~120 KB, so the threshold is sized for a few in-flight
+            // HD frames before dropping.
+            if (dc.bufferedAmount() > 512 * 1024) {
                 Log.d(TAG, "DataChannel back-pressure, drop frame buffered=" + dc.bufferedAmount());
                 return true; // still "handled" — do not also spam Socket.IO
             }

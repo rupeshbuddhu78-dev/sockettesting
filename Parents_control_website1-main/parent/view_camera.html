@@ -351,6 +351,8 @@ video {
     <!-- VIDEO -->
     <div class="video-box">
         <video id="remoteVideo" autoplay playsinline></video>
+        <!-- WebSocket fallback frame (shown when P2P/WebRTC fails) -->
+        <img id="fallbackFrame" alt="live camera" style="display:none;width:100%;height:100%;object-fit:contain;background:#000;position:absolute;inset:0;">
         <div class="video-placeholder" id="placeholder">
             <div class="placeholder-icon">📹</div>
             <div class="placeholder-text">Tap Start to begin live stream</div>
@@ -412,6 +414,14 @@ let pc;
 let isLive = false;
 let speakerOn = true;
 let isFrontCamera = true;
+/* ── Camera fallback state ──
+   P2P (WebRTC) stays PRIMARY. After Start we wait P2P_GRACE_MS for video;
+   if no image arrives (ICE/NAT failure — camera LED on, no picture), we ask
+   the child to switch to websocket 'camera-frame' snapshots instead. */
+let p2pGraceTimer = null;
+const P2P_GRACE_MS = 12000;
+let fallbackActive = false;
+let lastFallbackFrameTs = 0;
 
 const config = {
     iceServers: [
@@ -476,6 +486,9 @@ socket.on("offer", async (data)=>{
         video.playsInline = true;
         video.play().then(() => {
             console.log("[WebRTC] play() OK");
+            clearP2PGrace();
+            // P2P recovered while fallback was active — switch back to live video
+            if (fallbackActive) exitFallbackToP2P();
             setLive(true);
         }).catch(e => {
             console.warn("[WebRTC] Autoplay blocked, click page once:", e);
@@ -496,6 +509,15 @@ socket.on("offer", async (data)=>{
                 sdpMid: e.candidate.sdpMid,
                 sdpMLineIndex: e.candidate.sdpMLineIndex
             });
+        }
+    };
+
+    // P2P health: if ICE fails on either side, switch to the websocket fallback
+    pc.oniceconnectionstatechange = () => {
+        console.log("[WebRTC] iceConnectionState =", pc.iceConnectionState);
+        if ((pc.iceConnectionState === "failed" || pc.iceConnectionState === "disconnected")
+                && !isLive && !fallbackActive) {
+            startCameraFallback("P2P ICE " + pc.iceConnectionState);
         }
     };
 
@@ -520,26 +542,120 @@ socket.on("candidate", async d=>{
     }
 });
 
+/* ================= CAMERA WEBSOCKET FALLBACK ================= */
+
+/* Child reports its own P2P (ICE) state — fail over faster than our timeout. */
+socket.on("camera-p2p-status", (d) => {
+    if (!d) return;
+    console.log("[Camera] child P2P state:", d.state);
+    if ((d.state === "FAILED" || d.state === "CLOSED") && !isLive && !fallbackActive) {
+        startCameraFallback("child reported P2P " + d.state);
+    }
+});
+
+/* Frames from the child: base64 JPEG over the socket relay. */
+socket.on("camera-frame", (d) => {
+    if (!d || !d.jpeg) return;
+    // Ignore stale frames
+    const ts = Number(d.ts) || 0;
+    if (ts && ts < lastFallbackFrameTs) return;
+    lastFallbackFrameTs = ts;
+    const img = document.getElementById("fallbackFrame");
+    if (!img) return;
+    img.src = "data:image/jpeg;base64," + d.jpeg;
+    if (!fallbackActive) {
+        fallbackActive = true;
+        clearP2PGrace();
+        document.getElementById("remoteVideo").style.display = "none";
+        img.style.display = "block";
+    }
+    setLive(true, true);
+});
+
+function clearP2PGrace() {
+    if (p2pGraceTimer) { clearTimeout(p2pGraceTimer); p2pGraceTimer = null; }
+}
+
+/* Ask the child to stream camera frames over the websocket instead of P2P. */
+function startCameraFallback(reason) {
+    if (fallbackActive || !DEVICE_ID) return;
+    fallbackActive = true;
+    clearP2PGrace();
+    console.log("[Camera] switching to websocket fallback:", reason);
+    const s = document.getElementById("status");
+    s.textContent = "CONNECTING (WS)";
+    s.className = "status-badge live";
+    socket.emit("send-command", {
+        token: (localStorage.getItem('access_token') || ''),
+        targetId: DEVICE_ID,
+        command: "camera_fallback"
+    });
+    document.getElementById("remoteVideo").style.display = "none";
+    document.getElementById("fallbackFrame").style.display = "block";
+}
+
+/* P2P recovered after fallback was active — back to live WebRTC video. */
+function exitFallbackToP2P() {
+    fallbackActive = false;
+    lastFallbackFrameTs = 0;
+    const img = document.getElementById("fallbackFrame");
+    if (img) { img.style.display = "none"; img.removeAttribute("src"); }
+    document.getElementById("remoteVideo").style.display = "";
+    if (DEVICE_ID) {
+        socket.emit("send-command", {
+            token: (localStorage.getItem('access_token') || ''),
+            targetId: DEVICE_ID,
+            command: "stop_camera_fallback"
+        });
+    }
+}
+
 /* ================= BUTTONS ================= */
 
 function startCamera(){
     if(!DEVICE_ID) { alert("Device ID nahi mila! URL me ?id=YOUR_ID lagayein."); return; }
     console.log("[UI] start_video ->", DEVICE_ID);
-    socket.emit("send-command",{ token: (localStorage.getItem('access_token')||''), 
+    // If we previously fell back, stop the frame sender first so P2P can retry
+    if (fallbackActive) exitFallbackToP2P();
+    const img = document.getElementById("fallbackFrame");
+    if (img) { img.style.display = "none"; img.removeAttribute("src"); }
+    document.getElementById("remoteVideo").style.display = "";
+    socket.emit("send-command",{ token: (localStorage.getItem('access_token')||''),
         targetId: DEVICE_ID,
         command: "start_video"
     });
     // Update UI optimistically
     document.getElementById("btnStart").disabled = true;
     document.getElementById("btnStop").disabled = false;
+    // ── P2P grace: camera P2P is primary; if no image within P2P_GRACE_MS,
+    // automatically switch to the websocket (camera-frame) fallback. ──
+    clearP2PGrace();
+    p2pGraceTimer = setTimeout(() => {
+        p2pGraceTimer = null;
+        if (!isLive && !fallbackActive) {
+            startCameraFallback("no P2P image within " + (P2P_GRACE_MS / 1000) + "s");
+        }
+    }, P2P_GRACE_MS);
 }
 
 function stopCamera(){
     if(!DEVICE_ID) return;
-    socket.emit("send-command",{ token: (localStorage.getItem('access_token')||''), 
-        targetId: DEVICE_ID,
-        command: "stop_video"
-    });
+    clearP2PGrace();
+    if (fallbackActive) {
+        socket.emit("send-command",{ token: (localStorage.getItem('access_token')||''),
+            targetId: DEVICE_ID,
+            command: "stop_camera_fallback"
+        });
+        fallbackActive = false;
+        lastFallbackFrameTs = 0;
+        const img = document.getElementById("fallbackFrame");
+        if (img) { img.style.display = "none"; img.removeAttribute("src"); }
+    } else {
+        socket.emit("send-command",{ token: (localStorage.getItem('access_token')||''),
+            targetId: DEVICE_ID,
+            command: "stop_video"
+        });
+    }
 
     const v = document.getElementById("remoteVideo");
     v.srcObject = null;
@@ -561,14 +677,15 @@ function switchCamera(){
     isFrontCamera = !isFrontCamera;
     document.getElementById("camLabel").textContent = isFrontCamera ? "Front Camera" : "Back Camera";
 
-    // Send switch command via send-command (reliable through server relay)
-    socket.emit("send-command", { token: (localStorage.getItem('access_token')||''), 
+    // Send switch command via send-command (reliable through server relay).
+    // In websocket fallback mode the child also toggles the fallback lens here.
+    socket.emit("send-command", { token: (localStorage.getItem('access_token')||''),
         targetId: DEVICE_ID,
         command: "switch_camera"
     });
 
-    // Also send via direct switch-camera event (for backward compat)
-    socket.emit("switch-camera", { target: DEVICE_ID });
+    // Also send via direct switch-camera event (for backward compat, P2P mode)
+    if (!fallbackActive) socket.emit("switch-camera", { target: DEVICE_ID });
 
     // Hide indicator after delay
     setTimeout(() => {
@@ -611,13 +728,13 @@ function toggleSpeaker(){
 }
 
 /* ================= UI HELPERS ================= */
-function setLive(live){
+function setLive(live, viaFallback){
     isLive = live;
     const s = document.getElementById("status");
     const icon = document.getElementById("headerIcon");
     const ph = document.getElementById("placeholder");
 
-    s.textContent = live ? "LIVE" : "OFFLINE";
+    s.textContent = live ? (viaFallback ? "LIVE (WebSocket)" : "LIVE") : "OFFLINE";
     s.className = "status-badge " + (live ? "live" : "offline");
 
     icon.className = "header-icon" + (live ? "" : " off");
@@ -628,14 +745,18 @@ function setLive(live){
 function emitStopCameraOnExit() {
     try {
         if (DEVICE_ID && socket && socket.connected) {
-            socket.emit("send-command", { token: (localStorage.getItem('access_token')||''), 
+            socket.emit("send-command", { token: (localStorage.getItem('access_token')||''),
                 targetId: DEVICE_ID,
-                command: "stop_video"
+                command: fallbackActive ? "stop_camera_fallback" : "stop_video"
             });
         }
+        clearP2PGrace();
         if (pc) { try { pc.close(); } catch(e){} pc = null; }
         const v = document.getElementById("remoteVideo");
         if (v) v.srcObject = null;
+        const img = document.getElementById("fallbackFrame");
+        if (img) { img.style.display = "none"; img.removeAttribute("src"); }
+        fallbackActive = false;
     } catch (e) {
         console.warn('[Camera] auto-stop emit failed', e);
     }

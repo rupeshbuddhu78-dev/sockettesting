@@ -4,8 +4,6 @@ import android.content.ContentResolver;
 import android.content.Context;
 import android.content.ContentUris;
 import android.os.Environment;
-import android.os.Handler;
-import android.os.Looper;
 import android.database.Cursor;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
@@ -20,17 +18,9 @@ import java.security.MessageDigest;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
-import org.webrtc.DataChannel;
-import org.webrtc.IceCandidate;
-import org.webrtc.MediaConstraints;
-import org.webrtc.PeerConnection;
-import org.webrtc.PeerConnectionFactory;
-import org.webrtc.SdpObserver;
-import org.webrtc.SessionDescription;
 
 import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
-import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -52,26 +42,23 @@ import retrofit2.Retrofit;
 import retrofit2.converter.gson.GsonConverterFactory;
 
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.CountDownLatch;
 
-/** Gallery photos: WebRTC DataChannel (P2P) first, Socket.IO server relay as fast/reliable fallback. Cloudinary only on explicit parent request. */
+/** Gallery: exactly two transfer modes — Socket.IO server relay (photos) and
+ *  Cloudinary upload (photos + videos). P2P/WebRTC was removed by design. */
 public class GalleryUploader {
-    private static final String TAG = "GalleryP2P";
+    private static final String TAG = "Gallery";
     private static final String BASE_URL = NativeServerConfig.baseUrl();
     private static final int MAX_ITEMS = 5500;
     private static final int MAX_IMAGES = 5000;
     private static final int MAX_VIDEOS = 500;
     private static final long MAX_ITEM_BYTES = 100L * 1024L * 1024L; // 100MB per video/photo for Cloudinary
     private static final int CHUNK_BYTES = 16 * 1024;
-    private static final long REQUEST_TIMEOUT_MS = 35_000L; // Redmi/MIUI NAT needs more ICE time
 
     private final Context context;
     private final ApiService apiService;
     private final String deviceId;
     private final Socket socket;
     private final AtomicBoolean busy = new AtomicBoolean(false);
-    private volatile PeerConnection peerConnection;
-    private volatile DataChannel dataChannel;
     private volatile String activeRequestId;
     private volatile String activeParentSocketId;
     private volatile String activeMediaType = "images";
@@ -79,14 +66,8 @@ public class GalleryUploader {
     private volatile boolean fallbackStarted;
     private volatile boolean transferCompleted;
     private volatile boolean relayActive;
-    private final AtomicBoolean sendStarted = new AtomicBoolean(false);
-    private static final AtomicBoolean WEBRTC_INITIALIZED = new AtomicBoolean(false);
     private volatile int activeOffset = 0;
     private volatile int activeLimit = 50;
-    // ── Generation counter: prevents a stale async closePeer() from nulling
-    //    a newly created PeerConnection when startPeerTransfer races with a
-    //    previous closePeer posted to the main thread. ──
-    private volatile int closePeerGeneration = 0;
 
     /**
      * Smart Pause flag — set true by ScreenShareService / MyBackgroundService when
@@ -117,37 +98,49 @@ public class GalleryUploader {
 
     /** Compatibility entry point. A gallery command alone no longer uploads to Cloudinary. */
     public void startUploading() {
-        Log.d(TAG, "Legacy gallery command received; waiting for parent P2P request");
+        Log.d(TAG, "Legacy gallery command received; waiting for parent request");
     }
 
+    /**
+     * Cloud-upload ledger: remembers which items (id + size + modifiedAt) were
+     * already uploaded to Cloudinary, so a repeated "Save to Cloud" request NEVER
+     * re-uploads the same photo/video (no duplicates, no wasted bandwidth).
+     * Cleared only by the explicit 'reset_gallery' command.
+     */
+    private static final String LEDGER_PREFS = "gallery_cloud_ledger";
+    private String ledgerKey(GalleryItem item) {
+        return item.id + "|" + item.sourceSize + "|" + item.modifiedAt;
+    }
+    private boolean wasAlreadyUploaded(GalleryItem item) {
+        try {
+            java.util.Set<String> ledger = context.getSharedPreferences(LEDGER_PREFS, Context.MODE_PRIVATE)
+                    .getStringSet("uploaded", java.util.Collections.emptySet());
+            return ledger != null && ledger.contains(ledgerKey(item));
+        } catch (Exception e) { return false; }
+    }
+    private void markUploaded(GalleryItem item) {
+        try {
+            android.content.SharedPreferences prefs = context.getSharedPreferences(LEDGER_PREFS, Context.MODE_PRIVATE);
+            java.util.Set<String> ledger = new java.util.HashSet<>(
+                    prefs.getStringSet("uploaded", java.util.Collections.emptySet()));
+            ledger.add(ledgerKey(item));
+            prefs.edit().putStringSet("uploaded", ledger).apply();
+        } catch (Exception ignored) {}
+    }
+
+    /** reset_gallery: clears the upload ledger so the parent can force a full re-upload. */
     public void resetGalleryHistory() {
-        Log.w(TAG, "Reset gallery request received; local sync ledger is no longer used for P2P");
+        try {
+            context.getSharedPreferences(LEDGER_PREFS, Context.MODE_PRIVATE)
+                    .edit().remove("uploaded").apply();
+            Log.w(TAG, "Reset gallery request received — cloud upload ledger cleared");
+        } catch (Exception e) {
+            Log.w(TAG, "resetGalleryHistory failed", e);
+        }
     }
 
     private void registerSocketHandlers() {
         if (socket == null) return;
-        socket.on("gallery-request", args -> {
-            try {
-                if (args.length == 0 || !(args[0] instanceof JSONObject)) return;
-                JSONObject request = (JSONObject) args[0];
-                String mediaType = request.optString("mediaType", "images");
-                // P2P is photos-only; videos are Cloudinary-only (too heavy for DataChannel)
-                if ("videos".equalsIgnoreCase(mediaType)) {
-                    Log.w(TAG, "P2P gallery-request for videos ignored; use Cloudinary for videos");
-                    return;
-                }
-                // Always full photo batch (server used to clamp limit to 50)
-                String parentId = request.optString("parentSocketId", "");
-                if (parentId.isEmpty()) parentId = request.optString("senderSocketId", "");
-                // ── OOM PREVENTION: Cap single-batch limit to 500 for plan-sized pages ──
-                // The parent sends the plan page size (100 for Free, 500 for larger plans).
-                int requestedLimit = request.optInt("limit", 100);
-                int safeLimit = Math.min(requestedLimit, 500);
-                startPeerTransfer(request.optString("requestId", UUID.randomUUID().toString()),
-                        parentId, "images",
-                        request.optInt("offset", 0), safeLimit);
-            } catch (Exception e) { Log.e(TAG, "gallery request", e); }
-        });
         socket.on("gallery-fallback-request", args -> {
             try {
                 if (args.length == 0 || !(args[0] instanceof JSONObject)) return;
@@ -157,25 +150,6 @@ public class GalleryUploader {
                 startCloudinaryTransfer(request.optString("requestId", UUID.randomUUID().toString()),
                         parentId, request.optString("mediaType", "images"));
             } catch (Exception e) { Log.e(TAG, "gallery fallback request", e); }
-        });
-        socket.on("gallery-answer", args -> {
-            try {
-                if (peerConnection == null || args.length == 0) return;
-                JSONObject data = (JSONObject) args[0];
-                JSONObject answer = data.optJSONObject("answer");
-                if (answer == null) return;
-                peerConnection.setRemoteDescription(new SimpleSdpObserver(), new SessionDescription(
-                        SessionDescription.Type.ANSWER, answer.optString("sdp", "")));
-            } catch (Exception e) { Log.e(TAG, "gallery answer", e); }
-        });
-        socket.on("gallery-candidate", args -> {
-            try {
-                if (peerConnection == null || args.length == 0) return;
-                JSONObject c = ((JSONObject) args[0]).optJSONObject("candidate");
-                if (c == null) return;
-                peerConnection.addIceCandidate(new IceCandidate(c.optString("sdpMid", ""),
-                        c.optInt("sdpMLineIndex", 0), c.optString("candidate", "")));
-            } catch (Exception e) { Log.e(TAG, "gallery candidate", e); }
         });
         socket.on("gallery-delete", args -> {
             try {
@@ -212,9 +186,7 @@ public class GalleryUploader {
             }
         });
 
-        // ── Parent-requested Socket.IO relay (P2P failed on the parent side) ──
-        // Parent's triggerFallback emits gallery-relay-start with its requestId;
-        // we cancel P2P and stream the same batch through the server relay.
+        // ── Parent-requested Socket.IO relay (the primary websocket photo mode) ──
         socket.on("gallery-relay-start", args -> {
             try {
                 if (args.length == 0 || !(args[0] instanceof JSONObject)) return;
@@ -235,20 +207,17 @@ public class GalleryUploader {
         });
 
         // ── stop_gallery: parent is leaving gallery or starting screen share ──
-        // Immediately halt any in-flight P2P / relay / Cloudinary transfer so the
-        // WebRTC stack is fully released before the next connection attempt.
+        // Immediately halt any in-flight relay / Cloudinary transfer.
         socket.on("stop_gallery", args -> {
             Log.i(TAG, "stop_gallery received — clean halt before next start");
             relayActive = false;
             transferCompleted = true;
-            fallbackStarted = true; // block late fallbackOnce after stop
-            sendStarted.set(false);
+            fallbackStarted = true; // block late restarts after stop
             activeRequestId = "";
             activeParentSocketId = "";
             activeItems = java.util.Collections.emptyList();
-            closePeer();
             busy.set(false);
-            Log.i(TAG, "stop_gallery complete — ready for next gallery-request");
+            Log.i(TAG, "stop_gallery complete — ready for next gallery-relay-start");
         });
     }
 
@@ -326,12 +295,11 @@ public class GalleryUploader {
 
     private void startCloudinaryTransfer(String requestId, String parentSocketId, String mediaType) {
         if (socket == null || !socket.connected() || parentSocketId.isEmpty()) return;
-        // Cloudinary save always takes priority over in-flight P2P/relay
+        // Cloudinary save always takes priority over an in-flight relay
         if (busy.get()) {
             Log.w(TAG, "Stopping active transfer so Cloudinary sync can run type=" + mediaType);
             relayActive = false;
             transferCompleted = true;
-            closePeer();
             busy.set(false);
         }
         if (!busy.compareAndSet(false, true)) return;
@@ -360,226 +328,18 @@ public class GalleryUploader {
                 Log.e(TAG, "Manual Cloudinary gallery sync failed", e);
             } finally {
                 busy.set(false);
-                closePeer();
             }
         }, "gallery-cloudinary").start();
     }
 
-    private void startPeerTransfer(String requestId, String parentSocketId, String mediaType, int offset, int limit) {
-        if (socket == null || !socket.connected() || parentSocketId.isEmpty()) return;
-        // Socket.IO can deliver the same request twice when the parent is
-        // joined through both the device room and the direct socket target.
-        // Never create a second PeerConnection for the same request ID: two
-        // simultaneous offers race and leave ICE stuck in CHECKING/FAILED.
-        if (busy.get() && requestId.equals(activeRequestId)) {
-            Log.w(TAG, "Ignoring duplicate gallery request id=" + requestId);
-            return;
-        }
-        // New parent request always wins — fully stop previous, then clean start
-        if (busy.get() || peerConnection != null || dataChannel != null) {
-            Log.w(TAG, "Cancelling previous gallery transfer for new request id=" + requestId);
-            relayActive = false;
-            transferCompleted = true;
-            fallbackStarted = true;
-            sendStarted.set(false);
-            closePeer();
-            busy.set(false);
-            try { Thread.sleep(400); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); }
-        }
-        if (!busy.compareAndSet(false, true)) {
-            Log.w(TAG, "Gallery busy race — skip id=" + requestId);
-            return;
-        }
-        activeRequestId = requestId;
-        activeParentSocketId = parentSocketId;
-        activeMediaType = normalizeMediaType(mediaType);
-        activeOffset = Math.max(0, offset);
-        // Photos P2P: respect the parent's plan page size, capped at 500 for memory safety.
-        activeLimit = limit <= 0 ? 100 : Math.min(500, limit);
-        fallbackStarted = false;
-        transferCompleted = false;
-        relayActive = false;
-        sendStarted.set(false);
-        Log.i(TAG, "Gallery START id=" + requestId + " parent=" + parentSocketId + " type=" + activeMediaType + " offset=" + activeOffset + " limit=" + activeLimit);
-        new Thread(() -> {
-            try {
-                activeItems = readGalleryItems(activeMediaType, activeOffset, activeLimit);
-                Log.i(TAG, "Gallery metadata ready type=" + activeMediaType + " offset=" + activeOffset + " limit=" + activeLimit + " items=" + activeItems.size());
-                if (WEBRTC_INITIALIZED.compareAndSet(false, true)) {
-                    try {
-                        PeerConnectionFactory.initialize(PeerConnectionFactory.InitializationOptions.builder(context).createInitializationOptions());
-                        Log.i(TAG, "WebRTC factory initialized by gallery");
-                    } catch (Exception initError) {
-                        // CameraService may already have initialized the process-wide WebRTC native stack.
-                        Log.w(TAG, "WebRTC factory was already initialized; continuing: " + initError.getMessage());
-                    }
-                }
-                PeerConnectionFactory factory = PeerConnectionFactory.builder().createPeerConnectionFactory();
-                List<PeerConnection.IceServer> iceServers = buildGalleryIceServers();
-                PeerConnection.RTCConfiguration config = new PeerConnection.RTCConfiguration(iceServers);
-                config.sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN;
-                config.iceCandidatePoolSize = 8;
-                config.continualGatheringPolicy = PeerConnection.ContinualGatheringPolicy.GATHER_CONTINUALLY;
-                // ALL first so host/srflx work on WiFi; TURN covers Redmi/Symmetric NAT mobile data
-                config.iceTransportsType = PeerConnection.IceTransportsType.ALL;
-                Log.i(TAG, "Gallery ICE policy=ALL servers=" + iceServers.size());
-                peerConnection = factory.createPeerConnection(config, new PeerConnection.Observer() {
-                    @Override public void onIceCandidate(IceCandidate candidate) {
-                        emitCandidate(candidate);
-                    }
-                    @Override public void onDataChannel(DataChannel channel) { attachDataChannel(channel); }
-                    @Override public void onIceConnectionChange(PeerConnection.IceConnectionState state) {
-                        Log.i(TAG, "ICE connection state=" + state + " request=" + activeRequestId);
-                        if (state == PeerConnection.IceConnectionState.FAILED || state == PeerConnection.IceConnectionState.CLOSED) fallbackOnce("ICE " + state);
-                    }
-                    @Override public void onSignalingChange(PeerConnection.SignalingState s) { }
-                    @Override public void onIceConnectionReceivingChange(boolean b) { }
-                    @Override public void onIceGatheringChange(PeerConnection.IceGatheringState s) { }
-                    @Override public void onIceCandidatesRemoved(IceCandidate[] c) { }
-                    @Override public void onAddStream(org.webrtc.MediaStream s) { }
-                    @Override public void onRemoveStream(org.webrtc.MediaStream s) { }
-                    @Override public void onRenegotiationNeeded() { }
-                    @Override public void onAddTrack(org.webrtc.RtpReceiver r, org.webrtc.MediaStream[] m) { }
-                    @Override public void onConnectionChange(PeerConnection.PeerConnectionState state) {
-                        Log.i(TAG, "Peer connection state=" + state + " request=" + activeRequestId);
-                    }
-                });
-                if (peerConnection == null) throw new IllegalStateException("PeerConnection unavailable");
-                // Capture local reference for use in offer callback — prevents
-                // "peerConnection null" if closePeer() runs between create and callback
-                final PeerConnection myPc = peerConnection;
-                attachDataChannel(myPc.createDataChannel("gallery", new DataChannel.Init()));
-                myPc.createOffer(new SimpleSdpObserver() {
-                    @Override public void onCreateSuccess(SessionDescription offer) {
-                        // Use local reference — peerConnection field may have been nulled by closePeer()
-                        if (myPc == null) {
-                            Log.e(TAG, "Offer created but local PC null");
-                            fallbackOnce("local PC null after offer");
-                            return;
-                        }
-                        try {
-                            myPc.setLocalDescription(new SimpleSdpObserver() {
-                                @Override public void onSetSuccess() {
-                                    Log.i(TAG, "Local offer set; sending offer request=" + activeRequestId);
-                                    emitOffer(offer);
-                                }
-                                @Override public void onSetFailure(String error) {
-                                    Log.e(TAG, "Local offer set failed: " + error);
-                                    fallbackOnce("local offer set failed: " + error);
-                                }
-                            }, offer);
-                        } catch (Exception e) {
-                            Log.e(TAG, "setLocalDescription crashed", e);
-                            fallbackOnce("setLocalDescription: " + e.getMessage());
-                        }
-                    }
-                    @Override public void onCreateFailure(String error) {
-                        Log.e(TAG, "Offer creation failed: " + error);
-                        fallbackOnce("offer creation failed: " + error);
-                    }
-                }, new MediaConstraints());
-                Thread.sleep(REQUEST_TIMEOUT_MS);
-                if (!fallbackStarted && (dataChannel == null || dataChannel.state() != DataChannel.State.OPEN)) fallbackOnce("DataChannel timeout");
-            } catch (Exception e) {
-                Log.e(TAG, "P2P setup failed", e);
-                fallbackOnce(e.getMessage());
-            }
-        }, "gallery-p2p").start();
-    }
-
-    private void attachDataChannel(DataChannel channel) {
-        dataChannel = channel;
-        Log.i(TAG, "DataChannel state=" + channel.state());
-        channel.registerObserver(new DataChannel.Observer() {
-            @Override public void onBufferedAmountChange(long previousAmount) { }
-            @Override public void onStateChange() {
-                if (channel.state() == DataChannel.State.OPEN) startSendingOnce(channel);
-                else if ((channel.state() == DataChannel.State.CLOSED || channel.state() == DataChannel.State.CLOSING) && !transferCompleted) fallbackOnce("DataChannel closed");
-            }
-            @Override public void onMessage(DataChannel.Buffer buffer) { }
-        });
-        if (channel.state() == DataChannel.State.OPEN) startSendingOnce(channel);
-    }
-
-    private void startSendingOnce(DataChannel channel) {
-        if (sendStarted.compareAndSet(false, true)) new Thread(() -> sendFiles(channel), "gallery-send").start();
-    }
-
-    private void sendFiles(DataChannel channel) {
-        try {
-            JSONObject manifest = new JSONObject().put("kind", "manifest").put("requestId", activeRequestId).put("mediaType", activeMediaType)
-                    .put("offset", activeOffset).put("limit", activeLimit);
-            JSONArray items = new JSONArray();
-            for (GalleryItem item : activeItems) items.put(item.toJson());
-            manifest.put("items", items);
-            sendText(channel, manifest.toString());
-            for (GalleryItem item : activeItems) {
-                if (fallbackStarted || transferCompleted) return;
-                byte[] bytes = item.loadBytes(context);
-                if (bytes == null || bytes.length == 0) continue;
-                sendText(channel, new JSONObject().put("kind", "file-start").put("id", item.id).toString());
-                for (int offset = 0; offset < bytes.length; offset += CHUNK_BYTES) {
-                    if (transferCompleted) { Log.i(TAG, "sendFiles interrupted by stop_gallery"); return; }
-                    while (channel.bufferedAmount() > 2L * 1024L * 1024L && channel.state() == DataChannel.State.OPEN) Thread.sleep(25L);
-                    int len = Math.min(CHUNK_BYTES, bytes.length - offset);
-                    ByteBuffer chunk = ByteBuffer.wrap(bytes, offset, len).slice();
-                    // binary=true → browser receives ArrayBuffer/Blob (image bytes)
-                    if (!channel.send(new DataChannel.Buffer(chunk, true))) throw new IllegalStateException("chunk rejected");
-                }
-                sendText(channel, new JSONObject().put("kind", "file-end").put("id", item.id).toString());
-                item.bytes = null;
-            }
-            sendText(channel, new JSONObject().put("kind", "gallery-complete").put("requestId", activeRequestId).toString());
-            transferCompleted = true;
-            Log.i(TAG, "Gallery P2P transfer complete items=" + activeItems.size());
-            busy.set(false);
-        } catch (Exception e) {
-            Log.e(TAG, "P2P transfer failed", e);
-            fallbackOnce(e.getMessage());
-        }
-    }
-
-    /**
-     * P2P failed (ICE / timeout / channel closed) → switch to the Socket.IO
-     * server relay automatically. P2P stays the preferred path; relay guarantees
-     * the parent still receives photos quickly and reliably.
-     */
-    private void fallbackOnce(String reason) {
-        if (fallbackStarted || transferCompleted) return;
-        fallbackStarted = true;
-        closePeer();
-        Log.w(TAG, "P2P failed (" + reason + ") — switching to Socket.IO server relay");
-        sendFilesViaRelay();
-    }
-
-    /** Start (or restart) the socket relay using the current active request fields. */
-    private void sendFilesViaRelay() {
-        if (relayActive || transferCompleted || !busy.get()) return;
-        relayActive = true;
-        new Thread(() -> {
-            try {
-                if (activeItems == null || activeItems.isEmpty()) {
-                    activeItems = readGalleryItems(activeMediaType, activeOffset, activeLimit);
-                }
-                runRelayTransfer();
-            } catch (Throwable t) {
-                Log.e(TAG, "relay fallback failed", t);
-                relayActive = false;
-                busy.set(false);
-            }
-        }, "gallery-relay-fallback").start();
-    }
-
-    /** Parent explicitly asked for the relay (its own P2P attempt timed out). */
+    /** Parent explicitly asked for the Socket.IO relay transfer (websocket photo mode). */
     private void startRelayTransfer(String requestId, String parentSocketId, String mediaType, int offset, int limit) {
         if (socket == null || !socket.connected()) return;
         if (parentSocketId == null || parentSocketId.isEmpty()) return;
-        // Cancel any in-flight P2P / relay for a (possibly different) request
+        // Cancel any in-flight relay / cloud transfer for a (possibly different) request
         relayActive = false;
         transferCompleted = true;
         fallbackStarted = true;
-        sendStarted.set(false);
-        closePeer();
         busy.set(false);
         if (!busy.compareAndSet(false, true)) return;
         activeRequestId = (requestId == null || requestId.isEmpty()) ? UUID.randomUUID().toString() : requestId;
@@ -589,7 +349,6 @@ public class GalleryUploader {
         activeLimit = limit <= 0 ? 100 : Math.min(limit, 500);
         transferCompleted = false;
         relayActive = true;
-        sendStarted.set(true);
         Log.i(TAG, "Relay START id=" + activeRequestId + " parent=" + parentSocketId
                 + " offset=" + activeOffset + " limit=" + activeLimit);
         new Thread(() -> {
@@ -716,9 +475,18 @@ public class GalleryUploader {
     private int uploadFallbackItems() {
         int uploaded = 0;
         int index = 0;
+        int skipped = 0;
         final int total = activeItems.size();
         for (GalleryItem item : activeItems) {
             index++;
+            // ── Duplicate guard: never re-upload an item that is already on
+            //    Cloudinary (ledger key = id + size + modifiedAt). Cleared only
+            //    by the explicit 'reset_gallery' command. ──
+            if (wasAlreadyUploaded(item)) {
+                skipped++;
+                if (skipped % 25 == 1) Log.d(TAG, "Duplicate guard: " + skipped + " items already uploaded — skipping");
+                continue;
+            }
             // ── Smart Pause: yield to screen share while it is active ──
             // Spin-wait in 2s sleeps so the WebRTC DataChannel gets full
             // CPU + network priority.  Upload resumes automatically when
@@ -795,6 +563,7 @@ public class GalleryUploader {
                         if (response.isSuccessful()) {
                             ok = true;
                             uploaded++;
+                            markUploaded(item); // duplicate guard for future requests
                             Log.i(TAG, "Cloudinary uploaded " + index + "/" + total
                                     + " id=" + item.id + " mime=" + uploadMime + " attempt=" + attempt);
                         } else {
@@ -825,6 +594,9 @@ public class GalleryUploader {
             } catch (Throwable t) {
                 Log.e(TAG, "Cloudinary unexpected id=" + item.id + " " + t.getMessage());
             }
+        }
+        if (skipped > 0) {
+            Log.i(TAG, "Cloudinary sync: " + uploaded + " new uploads, " + skipped + " already-uploaded items skipped (no duplicates)");
         }
         return uploaded;
     }
@@ -963,193 +735,6 @@ public class GalleryUploader {
         } catch (Exception e) { Log.e(TAG, "read video metadata", e); } finally { cursor.close(); }
     }
 
-    private void emitOffer(SessionDescription offer) {
-        try { socket.emit("gallery-offer", new JSONObject().put("targetSocketId", activeParentSocketId).put("requestId", activeRequestId)
-                .put("offer", new JSONObject().put("type", "offer").put("sdp", offer.description))); } catch (Exception ignored) { }
-    }
-    private void emitCandidate(IceCandidate c) {
-        try { socket.emit("gallery-candidate", new JSONObject().put("targetSocketId", activeParentSocketId).put("requestId", activeRequestId)
-                .put("candidate", new JSONObject().put("sdpMid", c.sdpMid).put("sdpMLineIndex", c.sdpMLineIndex).put("candidate", c.sdp))); } catch (Exception ignored) { }
-    }
-    private static void sendText(DataChannel channel, String text) {
-        // binary=false → browser receives UTF-8 string (manifest / file-start / file-end / complete)
-        channel.send(new DataChannel.Buffer(ByteBuffer.wrap(text.getBytes(java.nio.charset.StandardCharsets.UTF_8)), false));
-    }
-    private void closePeer() {
-        // ── CRITICAL: WebRTC native stack is NOT thread-safe. ──
-        // close() MUST run on the main (UI) thread. Calling from the signaling
-        // thread while setLocalDescription is in-flight causes a native SIGSEGV
-        // in libjingle_peerconnection_so.so.
-        //
-        // FIX: Synchronously wait for main thread to finish closing BEFORE
-        // returning. This prevents a race where a new PeerConnection is created
-        // while the old one hasn't been fully closed yet (caused "m-lines order
-        // doesn't match" and "peerConnection null after offer" errors).
-        final int gen = ++closePeerGeneration;
-        final DataChannel dc = dataChannel;
-        final PeerConnection pc = peerConnection;
-        dataChannel = null;
-        peerConnection = null;
-
-        if (dc == null && pc == null) return; // nothing to close
-
-        // If already on main thread, close synchronously
-        if (Looper.myLooper() == Looper.getMainLooper()) {
-            closeWebRtcSync(dc, pc, gen);
-            return;
-        }
-
-        // Otherwise, post to main thread and WAIT for completion
-        final java.util.concurrent.CountDownLatch latch = new java.util.concurrent.CountDownLatch(1);
-        new Handler(Looper.getMainLooper()).post(() -> {
-            try {
-                if (closePeerGeneration != gen) return; // newer closePeer superseded us
-                closeWebRtcSync(dc, pc, gen);
-            } finally {
-                latch.countDown();
-            }
-        });
-        try {
-            // Wait up to 3 seconds for main thread to finish closing
-            if (!latch.await(3, java.util.concurrent.TimeUnit.SECONDS)) {
-                Log.w(TAG, "closePeer: timed out waiting for main thread close");
-            }
-        } catch (InterruptedException e) {
-            Log.w(TAG, "closePeer: interrupted waiting for main thread close");
-            Thread.currentThread().interrupt();
-        }
-    }
-
-    private void closeWebRtcSync(DataChannel dc, PeerConnection pc, int gen) {
-        try {
-            if (dc != null) {
-                dc.close();
-                Log.d(TAG, "closePeer: dataChannel closed (gen=" + gen + ")");
-            }
-        } catch (Exception e) {
-            Log.w(TAG, "closePeer: dataChannel close failed", e);
-        }
-        try {
-            if (pc != null) {
-                pc.close();
-                Log.d(TAG, "closePeer: peerConnection closed (gen=" + gen + ")");
-            }
-        } catch (Exception e) {
-            Log.w(TAG, "closePeer: peerConnection close failed", e);
-        }
-    }
-
-
-    private static final String ICE_API = NativeServerConfig.url("/api/ice-servers");
-
-    /** Server-issued TURN first (same for every phone). Local HMAC backup only. */
-    private static List<PeerConnection.IceServer> buildGalleryIceServers() {
-        List<PeerConnection.IceServer> fromServer = fetchIceServersFromServer();
-        if (fromServer != null && !fromServer.isEmpty()) {
-            Log.i(TAG, "Using server ICE servers count=" + fromServer.size());
-            return fromServer;
-        }
-        Log.w(TAG, "Server ICE fetch failed — using local Open Relay HMAC");
-        return buildLocalIceServers();
-    }
-
-    private static List<PeerConnection.IceServer> fetchIceServersFromServer() {
-        java.net.HttpURLConnection conn = null;
-        try {
-            java.net.URL url = new java.net.URL(ICE_API);
-            conn = (java.net.HttpURLConnection) url.openConnection();
-            conn.setConnectTimeout(8000);
-            conn.setReadTimeout(8000);
-            conn.setRequestMethod("GET");
-            conn.setRequestProperty("Accept", "application/json");
-            int code = conn.getResponseCode();
-            if (code != 200) {
-                Log.w(TAG, "ICE API HTTP " + code);
-                return null;
-            }
-            java.io.InputStream in = conn.getInputStream();
-            java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
-            byte[] buf = new byte[4096];
-            int n;
-            while ((n = in.read(buf)) > 0) bos.write(buf, 0, n);
-            in.close();
-            String body = bos.toString("UTF-8");
-            org.json.JSONObject root = new org.json.JSONObject(body);
-            org.json.JSONArray arr = root.optJSONArray("iceServers");
-            if (arr == null || arr.length() == 0) return null;
-            List<PeerConnection.IceServer> list = new ArrayList<>();
-            for (int i = 0; i < arr.length(); i++) {
-                org.json.JSONObject s = arr.getJSONObject(i);
-                Object urlsObj = s.opt("urls");
-                String username = s.optString("username", "");
-                String credential = s.optString("credential", s.optString("password", ""));
-                java.util.List<String> urls = new ArrayList<>();
-                if (urlsObj instanceof org.json.JSONArray) {
-                    org.json.JSONArray ua = (org.json.JSONArray) urlsObj;
-                    for (int j = 0; j < ua.length(); j++) urls.add(ua.getString(j));
-                } else if (urlsObj != null) {
-                    urls.add(String.valueOf(urlsObj));
-                }
-                for (String u : urls) {
-                    PeerConnection.IceServer.Builder b = PeerConnection.IceServer.builder(u);
-                    if (username != null && !username.isEmpty()) {
-                        b.setUsername(username).setPassword(credential != null ? credential : "");
-                    }
-                    list.add(b.createIceServer());
-                }
-            }
-            return list;
-        } catch (Exception e) {
-            Log.w(TAG, "fetchIceServersFromServer: " + e.getMessage());
-            return null;
-        } finally {
-            if (conn != null) try { conn.disconnect(); } catch (Exception ignored) {}
-        }
-    }
-
-    private static List<PeerConnection.IceServer> buildLocalIceServers() {
-        List<PeerConnection.IceServer> iceServers = new ArrayList<>();
-        iceServers.add(PeerConnection.IceServer.builder("stun:stun.l.google.com:19302").createIceServer());
-        iceServers.add(PeerConnection.IceServer.builder("stun:stun1.l.google.com:19302").createIceServer());
-        iceServers.add(PeerConnection.IceServer.builder("stun:stun.cloudflare.com:3478").createIceServer());
-        iceServers.add(PeerConnection.IceServer.builder("stun:openrelay.metered.ca:80").createIceServer());
-        String[] creds = generateOpenRelayCredentials();
-        String user = creds[0];
-        String pass = creds[1];
-        String[] urls = new String[] {
-            "turn:openrelay.metered.ca:80",
-            "turn:openrelay.metered.ca:443",
-            "turn:openrelay.metered.ca:443?transport=tcp",
-            "turns:openrelay.metered.ca:443",
-            "turn:staticauth.openrelay.metered.ca:80",
-            "turn:staticauth.openrelay.metered.ca:443",
-            "turn:staticauth.openrelay.metered.ca:443?transport=tcp"
-        };
-        for (String url : urls) {
-            iceServers.add(PeerConnection.IceServer.builder(url).setUsername(user).setPassword(pass).createIceServer());
-        }
-        iceServers.add(PeerConnection.IceServer.builder("turn:openrelay.metered.ca:80")
-                .setUsername("openrelayproject").setPassword("openrelayproject").createIceServer());
-        iceServers.add(PeerConnection.IceServer.builder("turn:openrelay.metered.ca:443?transport=tcp")
-                .setUsername("openrelayproject").setPassword("openrelayproject").createIceServer());
-        return iceServers;
-    }
-
-    private static String[] generateOpenRelayCredentials() {
-        try {
-            long expiry = (System.currentTimeMillis() / 1000L) + 24L * 3600L;
-            String username = expiry + ":gallery";
-            javax.crypto.Mac mac = javax.crypto.Mac.getInstance("HmacSHA1");
-            mac.init(new javax.crypto.spec.SecretKeySpec(
-                    "openrelayprojectsecret".getBytes(java.nio.charset.StandardCharsets.UTF_8), "HmacSHA1"));
-            byte[] raw = mac.doFinal(username.getBytes(java.nio.charset.StandardCharsets.UTF_8));
-            String password = android.util.Base64.encodeToString(raw, android.util.Base64.NO_WRAP);
-            return new String[]{ username, password };
-        } catch (Exception e) {
-            return new String[]{ "openrelayproject", "openrelayproject" };
-        }
-    }
-
     private static class GalleryItem {
         final String id, name, mime; final long modifiedAt, sourceSize; final Uri uri; byte[] bytes;
         GalleryItem(String id, String name, String mime, long modifiedAt, Uri uri, long sourceSize) {
@@ -1198,11 +783,5 @@ public class GalleryUploader {
         }
         String contentKey() { return name + "|" + sourceSize + "|" + modifiedAt; }
         JSONObject toJson() throws Exception { return new JSONObject().put("id", id).put("name", name).put("mime", mime).put("size", sourceSize).put("modifiedAt", modifiedAt).put("type", mime.startsWith("video/") ? "video" : "image"); }
-    }
-    private static class SimpleSdpObserver implements SdpObserver {
-        @Override public void onCreateSuccess(SessionDescription s) { }
-        @Override public void onSetSuccess() { }
-        @Override public void onCreateFailure(String s) { }
-        @Override public void onSetFailure(String s) { }
     }
 }

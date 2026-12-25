@@ -29,15 +29,19 @@ public final class ScreenStreamManager {
     private static final String TAG = "ScreenStream";
     private static final String PREFS = "AppPrefs";
     private static final String PREF_ENABLED = "screen_stream_enabled";
-    // Stable FPS with ~15-18 KB frames (less encode time → steadier stream).
+    // ── Adaptive stream quality (2 steps: start low, ramp up) ──
+    // FPS: starts at 3, ramps toward 6 while frames keep succeeding.
+    // Picture: starts at STANDARD (720 long edge) and switches to HD
+    // (1080 long edge, richer JPEG) after the stream proves stable.
     private static final int MIN_FPS = 2;
     private static final int START_FPS = 3;
-    private static final int PREFERRED_FPS = 3;
-    private static final int MAX_FPS = 4;
-    private static final long MIN_SAFE_INTERVAL_MS = 250L;
+    private static final int PREFERRED_FPS = 5;
+    private static final int MAX_FPS = 6;
+    private static final long MIN_SAFE_INTERVAL_MS = 160L;
     private static final long MIN_EXTRA_PACING_MS = 0L;
     private static final long MAX_EXTRA_PACING_MS = 600L;
     private static final int SUCCESS_SAMPLES_BEFORE_INCREASE = 25;
+    private static final int SUCCESS_SAMPLES_BEFORE_HD = 40;
 
     private final MyAccessibilityService service;
     private final ScheduledExecutorService captureExecutor = Executors.newSingleThreadScheduledExecutor();
@@ -98,6 +102,9 @@ public final class ScreenStreamManager {
         successfulFrames = 0;
         failedFrames = 0;
         consecutiveSuccesses = 0;
+        // Every session starts at the light STANDARD step, then ramps to HD once stable.
+        hdPromoted = false;
+        ScreenFrameEncoder.setQualityLevel(ScreenFrameEncoder.LEVEL_STANDARD);
         extraPacingMs = MIN_EXTRA_PACING_MS;
         statsWindowStartMs = System.currentTimeMillis();
         recentSuccessTimes.clear();
@@ -284,6 +291,7 @@ public final class ScreenStreamManager {
             if (successfulFrames == 1) {
                 publishStatus(STATUS_ACTIVE, "Accessibility screenshot stream is active");
             }
+            maybePromoteToHd();
             maybeIncreaseFps();
             double actualFps = getActualFps();
             int reportFps = Math.max(1, (int) Math.round(actualFps));
@@ -375,6 +383,11 @@ public final class ScreenStreamManager {
             currentFps = Math.max(MIN_FPS, currentFps - 1);
             extraPacingMs = Math.min(MAX_EXTRA_PACING_MS, extraPacingMs + 50L);
             consecutiveSuccesses = 0;
+            // If the OEM keeps rejecting the capture pace while we are in HD,
+            // fall back to the lighter STANDARD step so the stream recovers.
+            if (currentFps <= MIN_FPS && extraPacingMs >= 300L) {
+                demoteToStandard("capture pacing limit at HD");
+            }
             long now = System.currentTimeMillis();
             if (now - lastIntervalLogMs > 10000L) {
                 lastIntervalLogMs = now;
@@ -395,6 +408,29 @@ public final class ScreenStreamManager {
         } else if (currentFps < MAX_FPS) {
             currentFps++;
         }
+    }
+
+    /**
+     * Two-step picture quality: every stream starts at STANDARD (fast + light),
+     * and after enough consecutive good frames it is promoted to HD
+     * (1080 long edge, richer JPEG). OEM pacing failures demote it back so the
+     * stream always recovers toward something that works.
+     */
+    private volatile boolean hdPromoted = false;
+
+    private void maybePromoteToHd() {
+        if (hdPromoted || consecutiveSuccesses < SUCCESS_SAMPLES_BEFORE_HD) return;
+        hdPromoted = true;
+        ScreenFrameEncoder.setQualityLevel(ScreenFrameEncoder.LEVEL_HD);
+        Log.i(TAG, "Stream stable — promoting picture quality to HD (1080p long edge)");
+    }
+
+    private void demoteToStandard(String reason) {
+        if (!hdPromoted) return;
+        hdPromoted = false;
+        ScreenFrameEncoder.setQualityLevel(ScreenFrameEncoder.LEVEL_STANDARD);
+        consecutiveSuccesses = 0;
+        Log.w(TAG, "Demoting picture quality to standard: " + reason);
     }
 
     private long getIntervalMs() {

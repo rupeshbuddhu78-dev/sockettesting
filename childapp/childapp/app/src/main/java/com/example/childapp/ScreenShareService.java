@@ -186,8 +186,18 @@ public class ScreenShareService extends Service {
             socket = IO.socket(SERVER_URL, options);
             socket.on(Socket.EVENT_CONNECT, args -> {
                 Log.d(TAG, "Screen transport connected");
-                socket.emit("join-room", deviceId + ROOM_SUFFIX);
-                socket.emit("join-room", deviceId);
+                // Role-based join so the server also gets a socket online signal
+                // (bare-string joins never marked the device online).
+                try {
+                    JSONObject mainRoom = new JSONObject();
+                    mainRoom.put("room", deviceId);
+                    mainRoom.put("role", "device");
+                    socket.emit("join-room", mainRoom);
+                    JSONObject screenRoom = new JSONObject();
+                    screenRoom.put("room", deviceId + ROOM_SUFFIX);
+                    screenRoom.put("role", "device");
+                    socket.emit("join-room", screenRoom);
+                } catch (Exception ignored) {}
                 boolean streaming = MyAccessibilityService.instance != null
                         && MyAccessibilityService.instance.isScreenStreaming();
                 sendScreenStatus(streaming ? ScreenStreamManager.STATUS_ACTIVE : ScreenStreamManager.STATUS_STOPPED,

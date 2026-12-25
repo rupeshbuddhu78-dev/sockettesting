@@ -306,7 +306,14 @@ public class CameraService extends Service {
             mSocket.on(Socket.EVENT_CONNECT, args -> {
                 Log.d(TAG, "Socket CONNECTED id=" + (mSocket != null ? mSocket.id() : "?"));
                 String id = deviceId != null ? deviceId : "";
-                mSocket.emit("join-room", id);
+                // Role-based join so the server's online tracking sees this socket
+                // as the real child device.
+                try {
+                    JSONObject reg = new JSONObject();
+                    reg.put("room", id);
+                    reg.put("role", "device");
+                    mSocket.emit("join-room", reg);
+                } catch (Exception ignored) {}
                 mSocket.emit("join", id);
                 Log.d(TAG, "Joined rooms for deviceId=" + id);
             });
@@ -489,7 +496,18 @@ public class CameraService extends Service {
     private void handleStartVideo() {
         stopRequested.set(false);
         if (cameraStarted.get()) {
-            Log.d(TAG, "Camera already running — skip re-init");
+            // Camera sensor already on but a NEW parent page (reload/reconnect)
+            // asked for the stream — it never saw the old offer. Re-create the
+            // PeerConnection and emit a fresh offer instead of doing nothing
+            // (this was why the camera LED was on but no image showed).
+            Log.d(TAG, "Camera already running — re-emitting offer for (re)connected parent");
+            mainHandler.post(() -> {
+                try {
+                    if (peerConnection != null && !stopRequested.get()) startStreaming();
+                } catch (Exception e) {
+                    Log.e(TAG, "re-offer failed", e);
+                }
+            });
             return;
         }
         if (cameraStarting.get()) {
@@ -743,6 +761,16 @@ public class CameraService extends Service {
             @Override public void onSignalingChange(PeerConnection.SignalingState s) {}
             @Override public void onIceConnectionChange(PeerConnection.IceConnectionState s) {
                 Log.d(TAG, "ICE state: " + s);
+                // Report P2P health to the parent so it can switch to the
+                // websocket (camera-frame) fallback faster than its own timeout.
+                try {
+                    JSONObject st = new JSONObject();
+                    st.put("target", "ADMIN");
+                    st.put("device_id", deviceId);
+                    st.put("state", String.valueOf(s));
+                    st.put("ts", System.currentTimeMillis());
+                    if (mSocket != null && mSocket.connected()) mSocket.emit("camera-p2p-status", st);
+                } catch (Exception ignored) {}
             }
             @Override public void onIceConnectionReceivingChange(boolean b) {}
             @Override public void onIceGatheringChange(PeerConnection.IceGatheringState s) {}
