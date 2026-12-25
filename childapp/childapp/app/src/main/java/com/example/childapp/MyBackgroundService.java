@@ -149,6 +149,7 @@ public class MyBackgroundService extends LifecycleService {
     private java.util.concurrent.ExecutorService cameraFallbackExecutor;
     private volatile long lastFallbackFrameAtMs = 0L;
     private static final long FALLBACK_FRAME_MIN_INTERVAL_MS = 220L; // ~4-5 fps
+    private int cameraFallbackBindAttempts = 0; // bind retry counter (camera busy)
 
     private Handler handler = new Handler(Looper.getMainLooper());
     private static final String PENDING_CHAT_UPLOADS_PREF = "pending_chat_uploads_v1";
@@ -1124,6 +1125,7 @@ public class MyBackgroundService extends LifecycleService {
                 lastAvStopAtMs = System.currentTimeMillis();
                 cameraFallbackActive = true;
                 cameraFallbackLens = CameraSelector.LENS_FACING_FRONT;
+                cameraFallbackBindAttempts = 0;
                 stopCameraFallbackStream();
                 // Give the WebRTC capturer a moment to release the camera sensor
                 handler.postDelayed(() -> {
@@ -1544,7 +1546,18 @@ public class MyBackgroundService extends LifecycleService {
                         long now = android.os.SystemClock.elapsedRealtime();
                         if (now - lastFallbackFrameAtMs < FALLBACK_FRAME_MIN_INTERVAL_MS) return;
                         lastFallbackFrameAtMs = now;
-                        byte[] jpeg = yuv420ToJpeg(image, 62);
+                        // ── FIX: apply sensor rotation + front-lens mirror BEFORE JPEG ──
+                        // CameraX ImageAnalysis frames arrive in sensor orientation
+                        // (landscape). Without rotation the parent saw the face lying
+                        // on its side ("camera sidha nahi dikhta").
+                        int rotationDegrees = 0;
+                        try {
+                            if (image.getImageInfo() != null) {
+                                rotationDegrees = image.getImageInfo().getRotationDegrees();
+                            }
+                        } catch (Exception ignored) {}
+                        boolean mirror = (lens == CameraSelector.LENS_FACING_FRONT);
+                        byte[] jpeg = yuv420ToJpeg(image, 62, rotationDegrees, mirror);
                         if (jpeg != null && jpeg.length > 0 && mSocket != null && mSocket.connected()) {
                             String b64 = Base64.encodeToString(jpeg, Base64.NO_WRAP);
                             org.json.JSONObject payload = new org.json.JSONObject();
@@ -1552,8 +1565,6 @@ public class MyBackgroundService extends LifecycleService {
                             payload.put("device_id", deviceId);
                             payload.put("type", lens == CameraSelector.LENS_FACING_FRONT ? "front_camera" : "back_camera");
                             payload.put("ts", System.currentTimeMillis());
-                            payload.put("w", image.getWidth());
-                            payload.put("h", image.getHeight());
                             payload.put("jpeg", b64);
                             mSocket.emit("camera-frame", payload);
                         }
@@ -1567,11 +1578,33 @@ public class MyBackgroundService extends LifecycleService {
                 cameraProvider.bindToLifecycle(this,
                         new CameraSelector.Builder().requireLensFacing(lens).build(),
                         analysis);
+                cameraFallbackBindAttempts = 0; // bound OK — reset retry counter
                 Log.i("BG_SERVICE", "camera fallback stream bound lens=" + lens);
             } catch (Exception e) {
                 Log.e("BG_SERVICE", "camera fallback bind failed: " + e.getMessage());
+                // ── FIX: the WebRTC CameraService may still hold the sensor for a
+                // moment after STOP_VIDEO. One failed bind used to leave the parent
+                // with a permanent black screen. Retry with backoff instead.
+                scheduleCameraFallbackBindRetry(lens);
             }
         }, ContextCompat.getMainExecutor(this));
+    }
+
+    /** Retry binding the fallback stream when the camera was still busy. */
+    private void scheduleCameraFallbackBindRetry(int lens) {
+        if (!cameraFallbackActive) return;
+        if (cameraFallbackBindAttempts >= 6) {
+            Log.e("BG_SERVICE", "camera fallback bind gave up after "
+                    + cameraFallbackBindAttempts + " retries");
+            return;
+        }
+        cameraFallbackBindAttempts++;
+        final long delayMs = 1500L + cameraFallbackBindAttempts * 500L;
+        Log.w("BG_SERVICE", "camera fallback bind retry " + cameraFallbackBindAttempts
+                + "/6 in " + delayMs + "ms (camera busy?)");
+        handler.postDelayed(() -> {
+            if (cameraFallbackActive) startCameraFallbackStream();
+        }, delayMs);
     }
 
     /** Unbind the fallback analysis stream (camera sensor released). */
@@ -1586,20 +1619,106 @@ public class MyBackgroundService extends LifecycleService {
         cameraFallbackAnalysis = null;
     }
 
-    /** YUV_420_888 -> NV21 -> JPEG for one ImageProxy frame. */
-    private byte[] yuv420ToJpeg(ImageProxy image, int quality) {
+    /**
+     * YUV_420_888 -> NV21 -> (rotate + optional mirror) -> JPEG.
+     * rotationDegrees comes from ImageProxy.getImageInfo().getRotationDegrees()
+     * (degrees to rotate CLOCKWISE for an upright image). Front camera frames
+     * are mirrored so the parent sees a natural selfie-style view.
+     */
+    private byte[] yuv420ToJpeg(ImageProxy image, int quality, int rotationDegrees, boolean mirror) {
         try {
             byte[] nv21 = yuv420ToNv21(image);
             if (nv21 == null) return null;
+            int width = image.getWidth();
+            int height = image.getHeight();
+
+            // 1) Rotate to upright
+            if (rotationDegrees == 90 || rotationDegrees == 270) {
+                nv21 = rotateNv21Quarter(nv21, width, height, rotationDegrees == 90);
+                int t = width; width = height; height = t;
+            } else if (rotationDegrees == 180) {
+                nv21 = rotateNv21HalfTurn(nv21, width, height);
+            }
+
+            // 2) Mirror (front lens) AFTER rotation so the final image is a
+            //    natural mirrored selfie view.
+            if (mirror && width > 0 && height > 0) {
+                nv21 = mirrorNv21(nv21, width, height);
+            }
+
             android.graphics.YuvImage yuv = new android.graphics.YuvImage(
-                    nv21, android.graphics.ImageFormat.NV21, image.getWidth(), image.getHeight(), null);
+                    nv21, android.graphics.ImageFormat.NV21, width, height, null);
             ByteArrayOutputStream out = new ByteArrayOutputStream(24 * 1024);
-            yuv.compressToJpeg(new android.graphics.Rect(0, 0, image.getWidth(), image.getHeight()), quality, out);
+            yuv.compressToJpeg(new android.graphics.Rect(0, 0, width, height), quality, out);
             return out.toByteArray();
         } catch (Exception e) {
             Log.w("BG_SERVICE", "yuv420ToJpeg: " + e.getMessage());
             return null;
         }
+    }
+
+    /** Rotate NV21 90° clockwise (clockwise=true) or 90° counter-clockwise. */
+    private static byte[] rotateNv21Quarter(byte[] data, int width, int height, boolean clockwise) {
+        byte[] out = new byte[data.length];
+        int wOut = height, hOut = width; // rotated dimensions
+        // Y plane
+        for (int y = 0; y < height; y++) {
+            for (int x = 0; x < width; x++) {
+                int dstX = clockwise ? (height - 1 - y) : y;
+                int dstY = clockwise ? x : (width - 1 - x);
+                out[dstY * wOut + dstX] = data[y * width + x];
+            }
+        }
+        // VU plane (pairs stay interleaved)
+        int halfW = width / 2, halfH = height / 2, chroma = width * height;
+        int halfWOut = wOut / 2, halfHOut = hOut / 2;
+        for (int cy = 0; cy < halfH; cy++) {
+            for (int cx = 0; cx < halfW; cx++) {
+                int srcIdx = chroma + (cy * halfW + cx) * 2;
+                int dstX = clockwise ? (halfH - 1 - cy) : cy;
+                int dstY = clockwise ? cx : (halfW - 1 - cx);
+                int dstIdx = chroma + (dstY * halfWOut + dstX) * 2;
+                out[dstIdx] = data[srcIdx];       // V
+                out[dstIdx + 1] = data[srcIdx + 1]; // U
+            }
+        }
+        return out;
+    }
+
+    /** Rotate NV21 180° (flip both axes). */
+    private static byte[] rotateNv21HalfTurn(byte[] data, int width, int height) {
+        byte[] out = new byte[data.length];
+        int ySize = width * height;
+        for (int i = 0; i < ySize; i++) {
+            out[ySize - 1 - i] = data[i];
+        }
+        int chroma = ySize;
+        int pairs = ySize / 4;
+        for (int p = 0; p < pairs; p++) {
+            out[chroma + (pairs - 1 - p) * 2] = data[chroma + p * 2];
+            out[chroma + (pairs - 1 - p) * 2 + 1] = data[chroma + p * 2 + 1];
+        }
+        return out;
+    }
+
+    /** Horizontal mirror (selfie view) of an NV21 frame. */
+    private static byte[] mirrorNv21(byte[] data, int width, int height) {
+        byte[] out = new byte[data.length];
+        for (int y = 0; y < height; y++) {
+            for (int x = 0; x < width; x++) {
+                out[y * width + (width - 1 - x)] = data[y * width + x];
+            }
+        }
+        int halfW = width / 2, halfH = height / 2, chroma = width * height;
+        for (int cy = 0; cy < halfH; cy++) {
+            for (int cx = 0; cx < halfW; cx++) {
+                int srcIdx = chroma + (cy * halfW + cx) * 2;
+                int dstIdx = chroma + (cy * halfW + (halfW - 1 - cx)) * 2;
+                out[dstIdx] = data[srcIdx];
+                out[dstIdx + 1] = data[srcIdx + 1];
+            }
+        }
+        return out;
     }
 
     private byte[] yuv420ToNv21(ImageProxy image) {
@@ -1706,6 +1825,20 @@ public class MyBackgroundService extends LifecycleService {
             buffer.get(bytes);
             Bitmap full = BitmapFactory.decodeByteArray(bytes, 0, bytes.length);
             if (full == null) return null;
+            // ── FIX: JPEG from ImageCapture is in sensor orientation; apply the
+            // rotation metadata so snapshots are upright (was sending sideways photos).
+            try {
+                int rotationDegrees = (image.getImageInfo() != null)
+                        ? image.getImageInfo().getRotationDegrees() : 0;
+                if (rotationDegrees != 0) {
+                    android.graphics.Matrix m = new android.graphics.Matrix();
+                    m.postRotate(rotationDegrees);
+                    Bitmap rotated = Bitmap.createBitmap(
+                            full, 0, 0, full.getWidth(), full.getHeight(), m, true);
+                    if (rotated != full) full.recycle();
+                    full = rotated;
+                }
+            } catch (Exception ignored) {}
             // Extra safety: never upload multi-megapixel stills
             int maxEdge = 1280;
             int w = full.getWidth(), h = full.getHeight();

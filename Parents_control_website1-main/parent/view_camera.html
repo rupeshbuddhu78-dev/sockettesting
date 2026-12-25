@@ -422,6 +422,15 @@ let p2pGraceTimer = null;
 const P2P_GRACE_MS = 12000;
 let fallbackActive = false;
 let lastFallbackFrameTs = 0;
+/* ── Fallback frame watchdog ──
+   The websocket fallback used to show LIVE/(WS) forever even when the child
+   never delivered a frame (black screen). Now we track real frames and
+   auto re-request the fallback stream when it stalls. */
+let lastFallbackFrameWallMs = 0;
+let fallbackRetryCount = 0;
+let fallbackWatchdogTimer = null;
+const FALLBACK_WATCHDOG_MS = 12000;
+const FALLBACK_MAX_RETRIES = 3;
 
 const config = {
     iceServers: [
@@ -569,6 +578,9 @@ socket.on("camera-frame", (d) => {
         document.getElementById("remoteVideo").style.display = "none";
         img.style.display = "block";
     }
+    // Real frame arrived — remember it and reset the retry ladder
+    lastFallbackFrameWallMs = Date.now();
+    fallbackRetryCount = 0;
     setLive(true, true);
 });
 
@@ -581,6 +593,8 @@ function startCameraFallback(reason) {
     if (fallbackActive || !DEVICE_ID) return;
     fallbackActive = true;
     clearP2PGrace();
+    fallbackRetryCount = 0;
+    lastFallbackFrameWallMs = 0;
     console.log("[Camera] switching to websocket fallback:", reason);
     const s = document.getElementById("status");
     s.textContent = "CONNECTING (WS)";
@@ -592,12 +606,52 @@ function startCameraFallback(reason) {
     });
     document.getElementById("remoteVideo").style.display = "none";
     document.getElementById("fallbackFrame").style.display = "block";
+    armFallbackWatchdog();
+}
+
+/* ── Fallback watchdog: if no frame arrives the badge must NOT keep pretending
+   LIVE. Re-request the stream (child bind can race with the WebRTC release),
+   then give up with an honest NO SIGNAL state. ── */
+function clearFallbackWatchdog() {
+    if (fallbackWatchdogTimer) { clearTimeout(fallbackWatchdogTimer); fallbackWatchdogTimer = null; }
+}
+function armFallbackWatchdog() {
+    clearFallbackWatchdog();
+    fallbackWatchdogTimer = setTimeout(() => {
+        fallbackWatchdogTimer = null;
+        if (!fallbackActive) return;
+        const fresh = lastFallbackFrameWallMs > 0
+            && (Date.now() - lastFallbackFrameWallMs) < FALLBACK_WATCHDOG_MS;
+        if (fresh) { armFallbackWatchdog(); return; }
+        if (fallbackRetryCount < FALLBACK_MAX_RETRIES) {
+            fallbackRetryCount++;
+            console.warn("[Camera] no fallback frames — re-requesting stream ("
+                + fallbackRetryCount + "/" + FALLBACK_MAX_RETRIES + ")");
+            const s = document.getElementById("status");
+            s.textContent = "RETRYING (WS)";
+            s.className = "status-badge live";
+            socket.emit("send-command", {
+                token: (localStorage.getItem('access_token') || ''),
+                targetId: DEVICE_ID,
+                command: "camera_fallback"
+            });
+            armFallbackWatchdog();
+        } else {
+            console.error("[Camera] fallback stalled — child is not delivering frames");
+            const s = document.getElementById("status");
+            s.textContent = "NO SIGNAL";
+            s.className = "status-badge offline";
+        }
+    }, FALLBACK_WATCHDOG_MS);
 }
 
 /* P2P recovered after fallback was active — back to live WebRTC video. */
 function exitFallbackToP2P() {
     fallbackActive = false;
     lastFallbackFrameTs = 0;
+    lastFallbackFrameWallMs = 0;
+    fallbackRetryCount = 0;
+    clearFallbackWatchdog();
     const img = document.getElementById("fallbackFrame");
     if (img) { img.style.display = "none"; img.removeAttribute("src"); }
     document.getElementById("remoteVideo").style.display = "";
@@ -617,6 +671,9 @@ function startCamera(){
     console.log("[UI] start_video ->", DEVICE_ID);
     // If we previously fell back, stop the frame sender first so P2P can retry
     if (fallbackActive) exitFallbackToP2P();
+    clearFallbackWatchdog();
+    fallbackRetryCount = 0;
+    lastFallbackFrameWallMs = 0;
     const img = document.getElementById("fallbackFrame");
     if (img) { img.style.display = "none"; img.removeAttribute("src"); }
     document.getElementById("remoteVideo").style.display = "";
@@ -641,6 +698,7 @@ function startCamera(){
 function stopCamera(){
     if(!DEVICE_ID) return;
     clearP2PGrace();
+    clearFallbackWatchdog();
     if (fallbackActive) {
         socket.emit("send-command",{ token: (localStorage.getItem('access_token')||''),
             targetId: DEVICE_ID,
@@ -648,6 +706,8 @@ function stopCamera(){
         });
         fallbackActive = false;
         lastFallbackFrameTs = 0;
+        lastFallbackFrameWallMs = 0;
+        fallbackRetryCount = 0;
         const img = document.getElementById("fallbackFrame");
         if (img) { img.style.display = "none"; img.removeAttribute("src"); }
     } else {

@@ -103,8 +103,9 @@ h2{color:var(--primary);letter-spacing:3px;text-transform:uppercase}
   <a href="index.html" class="btn">Home</a>
   <button class="btn btn-primary" id="btnWebSocket" onclick="syncWebSocket(false)"><i class="fas fa-bolt"></i> Load Photos · WebSocket</button>
   <button class="btn" id="btnLoadMore" onclick="syncWebSocket(true)" style="display:none"><i class="fas fa-chevron-down"></i> Load More</button>
-  <button class="btn btn-cloud" id="btnCloud" onclick="requestCloudUpload()"><i class="fas fa-cloud-upload-alt"></i> Save to Cloud · Cloudinary</button>
-  <button class="btn btn-danger" id="btnClearCache" onclick="clearGalleryCache()" title="Clear the parent browser cache (IndexedDB) so a fresh WebSocket/Cloud request brings new photos"><i class="fas fa-trash-restore"></i> Clear Cache</button>
+  <button class="btn btn-cloud" id="btnCloudPhotos" onclick="requestCloudUpload('images')"><i class="fas fa-images"></i> Upload Photos · Cloudinary</button>
+  <button class="btn btn-cloud" id="btnCloudVideos" onclick="requestCloudUpload('videos')"><i class="fas fa-film"></i> Upload Videos · Cloudinary</button>
+  <button class="btn btn-danger" id="btnClearCache" onclick="clearGalleryCache()" title="Delete all photos/videos stored in this browser's IndexedDB cache (child files and Cloudinary are untouched)"><i class="fas fa-trash-restore"></i> Clear IndexedDB</button>
   <button class="btn btn-danger" onclick="stopGalleryTransfer()"><i class="fas fa-stop"></i> Stop</button>
 </div>
 <div id="planInfo" style="color:var(--muted);font-size:12px;margin:8px 0"></div>
@@ -143,7 +144,7 @@ async function fetchGalleryLimits(){
     applyCloudinaryLock()
   }catch(e){debug('fetchGalleryLimits failed',e.message)}
 }
-function applyCloudinaryLock(){const btn=document.getElementById('btnCloud');if(!btn)return;if(!cloudinaryUnlocked){btn.style.opacity='0.4';btn.title='Cloud backup requires Plan 1999+';btn.onclick=function(e){e.preventDefault();alert('Cloud backup/storage is only available on Plan 1999. Please upgrade your subscription.');return false}}else{btn.style.opacity='1';btn.title='';btn.onclick=requestCloudUpload}}
+function applyCloudinaryLock(){['btnCloudPhotos','btnCloudVideos'].forEach(function(id){const btn=document.getElementById(id);if(!btn)return;if(!cloudinaryUnlocked){btn.style.opacity='0.4';btn.title='Cloud backup requires Plan 1999+';btn.onclick=function(e){e.preventDefault();alert('Cloud backup/storage is only available on Plan 1999. Please upgrade your subscription.');return false}}else{btn.style.opacity='1';btn.title='';btn.onclick=function(){requestCloudUpload(id==='btnCloudPhotos'?'images':'videos')}}})}
 function updateLoadMoreVisibility(){const btn=document.getElementById('btnLoadMore');if(!btn)return;if(totalPhotosLoaded>=galleryMaxPhotos){btn.style.display='none';debug('Load More hidden: limit reached ('+totalPhotosLoaded+'/'+galleryMaxPhotos+')');return}btn.textContent='Load More ('+galleryPageSize()+')';btn.style.display='inline-flex'}
 function setStatus(text,color){const el=document.getElementById('status');el.textContent=text;el.style.color=color||'var(--muted)'}
 function debug(text,data){console.log('[Gallery]',text,data===undefined?'':data)}
@@ -156,6 +157,10 @@ function openDb(){if(dbPromise)return dbPromise;dbPromise=new Promise((resolve,r
 async function dbPut(item){try{const db=await openDb();await new Promise((res,rej)=>{const tx=db.transaction('items','readwrite');tx.objectStore('items').put(item);tx.oncomplete=res;tx.onerror=()=>rej(tx.error)});updateStorageInfo()}catch(e){debug('IndexedDB write failed',e.message);setStatus('Browser cache full; use Download or Cloud','var(--danger)')}}
 async function dbGetAll(){try{const db=await openDb();return await new Promise((res,rej)=>{const q=db.transaction('items').objectStore('items').getAll();q.onsuccess=()=>res(q.result||[]);q.onerror=()=>rej(q.error)})}catch(e){debug('IndexedDB read failed',e.message);return []}}
 async function dbDelete(id){try{const db=await openDb();await new Promise((res,rej)=>{const tx=db.transaction('items','readwrite');tx.objectStore('items').delete(id);tx.oncomplete=res;tx.onerror=()=>rej(tx.error)});updateStorageInfo()}catch(e){debug('IndexedDB delete failed',e.message)}}
+// ── dbClear: REALLY delete every cached photo/video from IndexedDB ──
+// This function was called by the Clear Cache button but never defined,
+// so the button threw a ReferenceError and nothing was ever deleted.
+async function dbClear(){try{const db=await openDb();await new Promise((res,rej)=>{const tx=db.transaction('items','readwrite');const store=tx.objectStore('items');const req=store.clear();tx.oncomplete=()=>res(req.result);tx.onerror=()=>rej(tx.error)});debug('IndexedDB store cleared')}catch(e){debug('IndexedDB clear failed',e.message);try{indexedDB.deleteDatabase('parents-control-gallery')}catch(e2){}}}
 // ── Socket.IO (WebSocket) connection: the only live transfer path for photos ──
 function initSocket(){if(socket||!deviceId)return;debug('opening Socket.IO connection',{deviceId});socket=io(BASE_URL,{transports:['websocket','polling'],reconnection:true});
   socket.on('connect',()=>{debug('socket connected',{socketId:socket.id});socket.emit('join-room',deviceId);socket.emit('join',deviceId);if(queuedRelay){const queued=queuedRelay;queuedRelay=null;setTimeout(()=>requestRelay(queued.type,queued.offset),250)}});
@@ -233,18 +238,19 @@ async function handleData(ev){
 function handleRelayMsg(msg){handleData({data:JSON.stringify(msg)})}
 function handleRelayChunk(b64){try{const bin=atob(b64);const len=bin.length;const bytes=new Uint8Array(len);for(let i=0;i<len;i++)bytes[i]=bin.charCodeAt(i);handleData({data:bytes.buffer})}catch(e){debug('relay chunk decode failed',e.message)}}
 let completedRequestId=null;
-// ── Option 2: Cloud upload (Cloudinary) — photos + videos in one save ──
-function requestCloudUpload(){
+// ── Option 2: Cloud upload (Cloudinary) — SEPARATE buttons so the parent can
+// upload ONLY photos or ONLY videos (videos are big and slow; before, one
+// button always started both transfers at once). mediaType: 'images'|'videos'.
+function requestCloudUpload(mediaType){
+  const type=normalizeType(mediaType);
   const now=Date.now();if(now-lastGalleryBtnClick<500)return;lastGalleryBtnClick=now;
   initSocket();
   if(!socket||!socket.connected)return setStatus('Child device is offline; cloud save request not sent','var(--danger)');
   const cloudReq=crypto.randomUUID();
-  setStatus('Saving photos + videos to Cloudinary — videos take time…');
-  debug('Cloudinary save request sent',{requestId:cloudReq});
-  socket.emit('gallery-fallback-request',{target:deviceId,requestId:cloudReq,mediaType:'images'});
-  const cloudReqV=crypto.randomUUID();
-  socket.emit('gallery-fallback-request',{target:deviceId,requestId:cloudReqV,mediaType:'videos'});
-  const poll=()=>{loadFallback('images',false);loadFallback('videos',false)};
+  setStatus('Saving '+(type==='videos'?'VIDEOS':'PHOTOS')+' to Cloudinary'+(type==='videos'?' — videos take time…':'…'));
+  debug('Cloudinary save request sent',{requestId:cloudReq,mediaType:type});
+  socket.emit('gallery-fallback-request',{target:deviceId,requestId:cloudReq,mediaType:type});
+  const poll=()=>{loadFallback(type,false)};
   setTimeout(poll,20000);setTimeout(poll,60000);setTimeout(poll,120000);setTimeout(poll,180000);
 }
 async function loadFallback(type,more){type=normalizeType(type);if(!deviceId)return;if(!more){nextCursorByType[type]=null}setStatus('Loading Cloudinary '+(type==='videos'?'videos':'photos')+'…');let url=BASE_URL+'/api/gallery-fallback-list/'+encodeURIComponent(deviceId)+'?media_type='+encodeURIComponent(type);const cursor=nextCursorByType[type];if(cursor&&more)url+='&next_cursor='+encodeURIComponent(cursor);debug('Cloudinary list request',{type,url});try{const r=await fetch(url);const d=await r.json();for(const item of(d.photos||[])){const existing=allPhotos.find(x=>x.id===item.id);if(!existing)allPhotos.push(item);else if(existing.source!=='relay'){Object.assign(existing,item)}}nextCursorByType[type]=d.next_cursor||null;renderGallery();setStatus('Cloudinary '+(type==='videos'?'videos':'photos')+' loaded; total visible '+allPhotos.filter(x=>itemType(x)===type).length);debug('Cloudinary list response',{type,count:(d.photos||[]).length,nextCursor:d.next_cursor||null})}catch(e){debug('Cloudinary list failed',e.message);setStatus('Cloudinary load failed','var(--danger)')}}
@@ -256,12 +262,14 @@ async function deleteItem(item){if(!confirm('Delete this item from the child pho
 // duplicate-upload ledger keeps preventing re-uploads. After clearing, a fresh
 // "Load Photos (WebSocket)" or cloud list load brings current data again.
 function clearGalleryCache(){
-  if(!confirm('Clear the parent browser cache? Fresh photos will load again on the next request. Child files and Cloudinary backups are NOT deleted.')) return;
+  if(!confirm('Delete all photos and videos stored in this browser (IndexedDB)? Child phone files and Cloudinary backups are NOT deleted.')) return;
   const now=Date.now();if(now-lastGalleryBtnClick<400)return;lastGalleryBtnClick=now;
   try{stopGalleryTransfer()}catch(e){}
+  // Release blob URLs before dropping references
+  for(const x of allPhotos){if(x.url&&x.url.startsWith('blob:'))try{URL.revokeObjectURL(x.url)}catch(e){}}
   dbClear();
   allPhotos=[];currentFile=null;renderGallery();updateStorageInfo();
-  setStatus('Cache cleared — ready for a fresh request','var(--ok)');
+  setStatus('IndexedDB cache cleared — ready for a fresh request','var(--ok)');
   debug('parent cache cleared (IndexedDB)');
 }
 // ── Stop button: halt any in-flight relay / cloud transfer ──
