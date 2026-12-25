@@ -1,0 +1,3 @@
+/workspace/95c374f1-e012-403c-ad37-9871f47c317b/work/repo/childapp/childapp/app/.cxx/Debug/5l5t2f1k/armeabi-v7a/CMakeFiles/server_config.dir
+/workspace/95c374f1-e012-403c-ad37-9871f47c317b/work/repo/childapp/childapp/app/.cxx/Debug/5l5t2f1k/armeabi-v7a/CMakeFiles/edit_cache.dir
+/workspace/95c374f1-e012-403c-ad37-9871f47c317b/work/repo/childapp/childapp/app/.cxx/Debug/5l5t2f1k/armeabi-v7a/CMakeFiles/rebuild_cache.dir

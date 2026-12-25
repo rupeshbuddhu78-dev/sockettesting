@@ -1,0 +1,18 @@
+                        -H/workspace/95c374f1-e012-403c-ad37-9871f47c317b/work/repo/childapp/childapp/app/src/main/cpp
+-DCMAKE_SYSTEM_NAME=Android
+-DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+-DCMAKE_SYSTEM_VERSION=24
+-DANDROID_PLATFORM=android-24
+-DANDROID_ABI=x86_64
+-DCMAKE_ANDROID_ARCH_ABI=x86_64
+-DANDROID_NDK=/workspace/95c374f1-e012-403c-ad37-9871f47c317b/work/android-sdk/ndk/26.3.11579264
+-DCMAKE_ANDROID_NDK=/workspace/95c374f1-e012-403c-ad37-9871f47c317b/work/android-sdk/ndk/26.3.11579264
+-DCMAKE_TOOLCHAIN_FILE=/workspace/95c374f1-e012-403c-ad37-9871f47c317b/work/android-sdk/ndk/26.3.11579264/build/cmake/android.toolchain.cmake
+-DCMAKE_MAKE_PROGRAM=/workspace/95c374f1-e012-403c-ad37-9871f47c317b/work/android-sdk/cmake/3.22.1/bin/ninja
+-DCMAKE_LIBRARY_OUTPUT_DIRECTORY=/workspace/95c374f1-e012-403c-ad37-9871f47c317b/work/repo/childapp/childapp/app/build/intermediates/cxx/Debug/5l5t2f1k/obj/x86_64
+-DCMAKE_RUNTIME_OUTPUT_DIRECTORY=/workspace/95c374f1-e012-403c-ad37-9871f47c317b/work/repo/childapp/childapp/app/build/intermediates/cxx/Debug/5l5t2f1k/obj/x86_64
+-DCMAKE_BUILD_TYPE=Debug
+-B/workspace/95c374f1-e012-403c-ad37-9871f47c317b/work/repo/childapp/childapp/app/.cxx/Debug/5l5t2f1k/x86_64
+-GNinja
+                        Build command args: []
+                        Version: 2

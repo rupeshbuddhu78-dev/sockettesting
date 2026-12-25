@@ -104,7 +104,7 @@ async function start() {
                     const ds = require('./services/device.service');
                     const prev = ds.getDevice(base) || {};
                     ds.setDevice(base, { ...prev, lastSeen: Date.now(), socketOnline: true });
-                    io.emit('device-status', { deviceId: base, isOnline: true, lastSeen: Date.now() });
+                    io.emit('device-status', { deviceId: base, isOnline: true, lastSeen: Date.now(), serverTime: Date.now() });
                 } catch (_) {}
             }
             console.log('[Socket]', socket.id, 'joined', roomId, 'role=' + role);
@@ -134,7 +134,7 @@ async function start() {
                 const ds = require('./services/device.service');
                 const prev = ds.getDevice(base) || {};
                 ds.setDevice(base, { ...prev, lastSeen: Date.now(), socketOnline: true });
-                io.emit('device-status', { deviceId: base, isOnline: true, lastSeen: Date.now() });
+                io.emit('device-status', { deviceId: base, isOnline: true, lastSeen: Date.now(), serverTime: Date.now() });
             } catch (_) {}
         };
         socket.on('device-ping', markChildSeen);
@@ -421,7 +421,8 @@ async function start() {
                         io.emit('device-status', {
                             deviceId: room,
                             isOnline: !!stillFresh,
-                            lastSeen: lastSeen
+                            lastSeen: lastSeen,
+                            serverTime: Date.now()
                         });
                     }
                 } catch (_) {}

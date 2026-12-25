@@ -652,8 +652,14 @@
                     const res = await authFetch(`/api/device-status/${encodeURIComponent(deviceId)}`, { cache: 'no-store' });
                     if (!res.ok) throw new Error('status ' + res.status);
                     const data = await res.json();
+                    // Clock-skew-proof: lastSeen uses the server clock; calibrate
+                    // against serverTime so a wrong browser clock cannot force
+                    // "Offline · Never seen" on a live device.
+                    var _srvTime = Number(data.serverTime);
+                    if (Number.isFinite(_srvTime) && _srvTime > 0) window.__serverClockSkewMs = _srvTime - Date.now();
+                    var _skew = Number.isFinite(window.__serverClockSkewMs) ? window.__serverClockSkewMs : 0;
                     const lastSeenMs = Number(data.lastSeen) || 0;
-                    const lastSeenAge = lastSeenMs ? Date.now() - lastSeenMs : Number.POSITIVE_INFINITY;
+                    const lastSeenAge = lastSeenMs ? (Date.now() + _skew) - lastSeenMs : Number.POSITIVE_INFINITY;
                     const isOnline = lastSeenAge >= 0 && lastSeenAge < 60000;
                     const card = document.createElement('div');
                     card.className = 'device-card';
@@ -809,7 +815,14 @@
                     if (!payload || !payload.deviceId) return;
                     var devId = String(payload.deviceId).toUpperCase();
                     clearTimeout(_timers[devId]);
-                    if (payload.isOnline && payload.lastSeen && Date.now() - Number(payload.lastSeen) >= 0 && Date.now() - Number(payload.lastSeen) < 60000) {
+                    // Clock-skew-proof freshness (serverTime + lastSeen both use
+                    // the server clock; the browser's own clock may be wrong).
+                    var _st = Number(payload.serverTime);
+                    if (Number.isFinite(_st) && _st > 0) window.__serverClockSkewMs = _st - Date.now();
+                    var _sk = Number.isFinite(window.__serverClockSkewMs) ? window.__serverClockSkewMs : 0;
+                    var ls = Number(payload.lastSeen) || 0;
+                    var age = ls ? (Date.now() + _sk) - ls : Number.POSITIVE_INFINITY;
+                    if (payload.isOnline && age >= 0 && age < 60000) {
                         // Online events are accepted only while their heartbeat is fresh.
                         updateDeviceCardStatus(devId, true);
                     } else {

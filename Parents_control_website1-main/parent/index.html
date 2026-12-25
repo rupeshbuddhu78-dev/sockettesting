@@ -1305,6 +1305,24 @@
             }
         }
 
+        // ── Clock-skew-proof freshness ──
+        // lastSeen timestamps are generated with the SERVER's clock. If this
+        // browser's clock is wrong (even a few minutes), Date.now()-lastSeen
+        // goes negative/huge and the device shows "Disconnected" forever.
+        // calibrateServerClock() learns the offset from serverTime; every
+        // status response/event from the server carries it.
+        var _serverClockSkewMs = 0;
+        function calibrateServerClock(serverTime){
+            var s = Number(serverTime);
+            if (Number.isFinite(s) && s > 0) _serverClockSkewMs = s - Date.now();
+        }
+        function isLastSeenFresh(lastSeen, windowMs){
+            var ls = Number(lastSeen);
+            if (!Number.isFinite(ls) || ls <= 0) return false;
+            var age = (Date.now() + _serverClockSkewMs) - ls;
+            return age >= 0 && age < (windowMs || 60000);
+        }
+
         async function updateDashboard() {
             if (!DEVICE_ID || dashboardRequestInFlight) return;
             dashboardRequestInFlight = true;
@@ -1316,9 +1334,9 @@
                     localStorage.setItem('last_model', data.model || DEVICE_ID);
                     document.getElementById('androidVer').innerText = data.version || "--";
                     // Last Seen is a child heartbeat, not parent-page activity.
-                    // Ignore any stale cached/server Online flag after 60 seconds.
-                    var lastSeenAge = data.lastSeen ? (Date.now() - Number(data.lastSeen)) : Number.POSITIVE_INFINITY;
-                    var online = !!data.lastSeen && lastSeenAge >= 0 && lastSeenAge < 60000;
+                    // Clock-skew-proof: compare with serverTime from the same response.
+                    calibrateServerClock(data.serverTime);
+                    var online = isLastSeenFresh(data.lastSeen, 60000);
                     if (online) {
                         offlinePollStreak = 0;
                         setStatus(true);
@@ -1619,7 +1637,12 @@
                     if (!payload) return;
                     if (String(payload.deviceId).toUpperCase() !== String(DEVICE_ID).toUpperCase()) return;
                     clearTimeout(_statusDebounceTimer);
-                    var eventFresh = payload.lastSeen && Date.now() - Number(payload.lastSeen) >= 0 && Date.now() - Number(payload.lastSeen) < 60000;
+                    // Clock-skew-proof: lastSeen comes from the SERVER clock, so
+                    // compare it with serverTime (also server clock), not the
+                    // browser's Date.now() — a wrong PC/phone clock used to show
+                    // "Disconnected" even while the device was live.
+                    calibrateServerClock(payload.serverTime);
+                    var eventFresh = payload.lastSeen && isLastSeenFresh(payload.lastSeen, 60000);
                     if (payload.isOnline && eventFresh) {
                         setStatus(true);
                     } else {

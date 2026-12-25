@@ -37,6 +37,10 @@ function setDevice(id, patch) {
 
 function getDeviceStatus(id) {
     id = normalizeId(id);
+    // serverTime lets parent browsers compute freshness even when their local
+    // clock is wrong (skew): lastSeen is generated with the SERVER clock, so the
+    // browser must compare it against serverTime, not its own Date.now().
+    const serverTime = Date.now();
     const d = devices.get(id);
     if (!d) {
         return {
@@ -44,6 +48,7 @@ function getDeviceStatus(id) {
             deviceId: id,
             isOnline: false,
             lastSeen: 0,
+            serverTime,
             exists: false,
             battery: 0,
             charging: false,
@@ -51,13 +56,14 @@ function getDeviceStatus(id) {
             version: '--',
         };
     }
-    const age = d.lastSeen ? Date.now() - Number(d.lastSeen) : Infinity;
+    const age = d.lastSeen ? serverTime - Number(d.lastSeen) : Infinity;
     const isOnline = age >= 0 && age < ONLINE_WINDOW_MS;
     return {
         id: id,
         deviceId: id,
         isOnline: !!isOnline,
         lastSeen: d.lastSeen || 0,
+        serverTime,
         battery: d.battery != null ? d.battery : 0,
         charging: !!d.charging,
         model: d.model || 'Unknown',
@@ -71,6 +77,7 @@ function getDeviceStatus(id) {
         id: id,
         deviceId: id,
         isOnline: !!isOnline,
+        serverTime,
     };
 }
 

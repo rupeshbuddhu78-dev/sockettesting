@@ -105,7 +105,7 @@ async function galleryFallbackList(req, res) {
 
 // GET /api/gallery-list/:device_id
 function galleryList(req, res) {
-    res.json({ photos: [], next_cursor: null, mode: 'p2p-first', fallbackEndpoint: '/api/gallery-fallback-list/' + encodeURIComponent(req.params.device_id) });
+    res.json({ photos: [], next_cursor: null, mode: 'websocket-relay-and-cloudinary', fallbackEndpoint: '/api/gallery-fallback-list/' + encodeURIComponent(req.params.device_id) });
 }
 
 // POST /api/upload-gallery-fallback
