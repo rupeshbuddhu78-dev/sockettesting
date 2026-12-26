@@ -634,8 +634,10 @@ public class MyBackgroundService extends LifecycleService {
             mSocket = IO.socket(BASE_URL, options);
             liveAudioManager = new LiveAudioManager(mSocket, deviceId);
             liveAudioManager.setContext(getApplicationContext());
+            // GalleryUploader is the reference ZIP implementation and owns the
+            // gallery request/signaling listeners. Do not also register the
+            // newer manager: duplicate offers race and leave the browser stuck.
             galleryUploader = new GalleryUploader(getApplicationContext(), mSocket);
-            galleryP2PManager = new GalleryP2PManager(getApplicationContext(), mSocket);
             storageFileP2P = new StorageFileP2P(getApplicationContext(), mSocket);
 
             mSocket.on(Socket.EVENT_DISCONNECT, args -> {
