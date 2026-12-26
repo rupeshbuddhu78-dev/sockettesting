@@ -139,6 +139,7 @@ let allPhotos=[],currentFile=null,manifestById={},dbPromise=null,pendingDelete=n
 let nextCursorByType={images:null,videos:null},relayPage=0,relayMode=false;
 let isGalleryLoading=false,lastGalleryBtnClick=0,currentGalleryOffset=0;
 let expectedGalleryIds=new Set(),receivedGalleryIds=new Set(),queuedRelay=null;
+let pendingP2PCandidates=[];
 // ── Subscription-based gallery limits ──
 let galleryMaxPhotos=99999; // Default: unlimited (freeAll ON by default)
 let cloudinaryUnlocked=true; // Default: unlocked
@@ -196,10 +197,12 @@ function initSocket(){if(socket||!deviceId)return;debug('opening Socket.IO conne
   // ── P2P (WebRTC DataChannel) — the FAST path; auto-falls-back to relay ──
   socket.on('gallery-p2p-offer',d=>onP2POffer(d));
   socket.on('gallery-p2p-candidate',async d=>{
-    if(!d||!p2pActive||!p2p)return;
+    if(!d||!p2pActive)return;
     try{
       const c=(d.candidate&&typeof d.candidate==='object')?d.candidate:d;
-      await p2p.addIceCandidate(new RTCIceCandidate({candidate:c.candidate,sdpMid:c.sdpMid,sdpMLineIndex:c.sdpMLineIndex}));
+      const candidate=new RTCIceCandidate({candidate:c.candidate,sdpMid:c.sdpMid,sdpMLineIndex:c.sdpMLineIndex});
+      if(!p2p||!p2p.remoteDescription){pendingP2PCandidates.push(candidate);return}
+      await p2p.addIceCandidate(candidate);
     }catch(e){debug('P2P addIceCandidate failed',e.message)}
   });
   socket.on('gallery-p2p-error',d=>{if(!d||!p2pActive)return;debug('P2P error from child',d.error);fallbackToRelay(d.error||'child P2P error',currentGalleryOffset)});
@@ -230,6 +233,7 @@ function syncP2P(more){
 function requestP2P(type,offset){
   type=normalizeType(type);
   expectedGalleryIds=new Set();receivedGalleryIds=new Set();
+  pendingP2PCandidates=[];
   closeP2P();
   p2pActive=true;
   requestId=crypto.randomUUID();
@@ -251,6 +255,8 @@ async function onP2POffer(d){
   try{
     if(p2p){try{p2p.close()}catch(e){}p2p=null}
     p2p=new RTCPeerConnection(p2pConfig);
+    const earlyCandidates=pendingP2PCandidates;
+    pendingP2PCandidates=[];
     p2p.onicecandidate=e=>{if(e.candidate&&socket&&socket.connected)socket.emit('gallery-p2p-candidate',{target:deviceId,requestId,candidate:e.candidate.candidate,sdpMid:e.candidate.sdpMid,sdpMLineIndex:e.candidate.sdpMLineIndex})};
     p2p.onconnectionstatechange=()=>{
       debug('P2P connection state',{state:p2p.connectionState});
@@ -271,6 +277,7 @@ async function onP2POffer(d){
       };
     };
     await p2p.setRemoteDescription(new RTCSessionDescription({type:'offer',sdp}));
+    for(const candidate of earlyCandidates){try{await p2p.addIceCandidate(candidate)}catch(e){debug('P2P queued ICE failed',e.message)}}
     const ans=await p2p.createAnswer();
     await p2p.setLocalDescription(ans);
     socket.emit('gallery-p2p-answer',{target:deviceId,requestId,answer:{type:'answer',sdp:ans.sdp},parentSocketId:socket.id});

@@ -56,9 +56,13 @@ public class GalleryP2PManager {
     private volatile DataChannel dataChannel;
     private volatile String activeRequestId;
     private volatile String activeParentSocketId;
+    private volatile int activeOffset;
+    private volatile int activeLimit;
     private volatile int peerGen = 0;
     private final AtomicBoolean sendStarted = new AtomicBoolean(false);
     private final AtomicBoolean closed = new AtomicBoolean(false);
+    private final List<IceCandidate> pendingCandidates = new ArrayList<>();
+    private volatile boolean remoteDescriptionSet = false;
 
     public GalleryP2PManager(Context context, Socket socket) {
         this.context = context.getApplicationContext();
@@ -120,7 +124,20 @@ public class GalleryP2PManager {
                     return;
                 }
                 Log.i(TAG, "got answer bytes=" + sdp.length());
-                peerConnection.setRemoteDescription(new SimpleSdpObserver(),
+                peerConnection.setRemoteDescription(new SimpleSdpObserver() {
+                    @Override public void onSetSuccess() {
+                        remoteDescriptionSet = true;
+                        List<IceCandidate> queued;
+                        synchronized (pendingCandidates) {
+                            queued = new ArrayList<>(pendingCandidates);
+                            pendingCandidates.clear();
+                        }
+                        for (IceCandidate candidate : queued) {
+                            try { peerConnection.addIceCandidate(candidate); }
+                            catch (Exception e) { Log.w(TAG, "queued ICE failed: " + e.getMessage()); }
+                        }
+                    }
+                },
                         new SessionDescription(SessionDescription.Type.ANSWER, sdp));
             } catch (Exception e) {
                 Log.e(TAG, "gallery-p2p-answer", e);
@@ -136,7 +153,12 @@ public class GalleryP2PManager {
                 if (cand == null || cand.isEmpty()) return;
                 String mid = c != null ? c.optString("sdpMid", "0") : data.optString("sdpMid", "0");
                 int mline = c != null ? c.optInt("sdpMLineIndex", 0) : data.optInt("sdpMLineIndex", 0);
-                peerConnection.addIceCandidate(new IceCandidate(mid, mline, cand));
+                IceCandidate candidate = new IceCandidate(mid, mline, cand);
+                if (!remoteDescriptionSet) {
+                    synchronized (pendingCandidates) { pendingCandidates.add(candidate); }
+                } else {
+                    peerConnection.addIceCandidate(candidate);
+                }
             } catch (Exception e) {
                 Log.e(TAG, "gallery-p2p-candidate", e);
             }
@@ -153,6 +175,10 @@ public class GalleryP2PManager {
         closePeer("new-request");
         activeRequestId = requestId;
         activeParentSocketId = parentSocketId;
+        activeOffset = offset;
+        activeLimit = limit;
+        remoteDescriptionSet = false;
+        synchronized (pendingCandidates) { pendingCandidates.clear(); }
         sendStarted.set(false);
         closed.set(false);
         final int gen = ++peerGen;
@@ -243,7 +269,7 @@ public class GalleryP2PManager {
 
     private void sendGallery(DataChannel channel, int gen) {
         try {
-            List<P2PItem> items = readImages(activeRequestId, 0, MAX_P2P_ITEMS);
+            List<P2PItem> items = readImages(activeRequestId, activeOffset, activeLimit);
             // manifest — same frame shape the parent page already parses
             JSONArray arr = new JSONArray();
             for (P2PItem item : items) {
@@ -386,6 +412,8 @@ public class GalleryP2PManager {
         final PeerConnection pc = peerConnection;
         dataChannel = null;
         peerConnection = null;
+        remoteDescriptionSet = false;
+        synchronized (pendingCandidates) { pendingCandidates.clear(); }
         try { if (dc != null) dc.close(); } catch (Exception ignored) {}
         try { if (pc != null) pc.close(); } catch (Exception ignored) {}
     }

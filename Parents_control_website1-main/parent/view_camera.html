@@ -472,6 +472,7 @@ socket.on("connect_error", (err) => console.error("[Socket] CONNECT_ERROR", err)
    camera LED turned on. Now they are queued and flushed once the remote
    description is set. ── */
 let pendingCandidates = [];
+let earlyCandidates = [];
 let remoteDescriptionSet = false;
 
 socket.on("offer", async (data)=>{
@@ -479,7 +480,10 @@ socket.on("offer", async (data)=>{
 
     if (pc) { try { pc.close(); } catch(e){} }
     pc = new RTCPeerConnection(config);
-    pendingCandidates = [];
+    // Socket.IO can deliver ICE before the SDP offer. Keep those candidates
+    // and apply them after the remote description is installed.
+    pendingCandidates = earlyCandidates;
+    earlyCandidates = [];
     remoteDescriptionSet = false;
 
     pc.ontrack = (event) => {
@@ -577,7 +581,7 @@ socket.on("offer", async (data)=>{
 
 /* ================= ICE ================= */
 socket.on("candidate", async d=>{
-    if(!pc || !d) return;
+    if(!d) return;
     let cand;
     try {
         cand = new RTCIceCandidate({
@@ -586,6 +590,10 @@ socket.on("candidate", async d=>{
             sdpMLineIndex: d.sdpMLineIndex
         });
     } catch (e) { console.warn("[WebRTC] bad candidate payload:", e); return; }
+    if(!pc) {
+        earlyCandidates.push(cand);
+        return;
+    }
     // Remote description not applied yet? queue — the offer handler flushes it
     if (!remoteDescriptionSet) {
         pendingCandidates.push(cand);
@@ -599,6 +607,8 @@ socket.on("candidate", async d=>{
 
 function startCamera(){
     if(!DEVICE_ID) { alert("Device ID nahi mila! URL me ?id=YOUR_ID lagayein."); return; }
+    earlyCandidates = [];
+    pendingCandidates = [];
     console.log("[UI] start_video ->", DEVICE_ID);
     socket.emit("send-command",{ token: (localStorage.getItem('access_token')||''),
         targetId: DEVICE_ID,
@@ -620,6 +630,8 @@ function stopCamera(){
     const v = document.getElementById("remoteVideo");
     v.srcObject = null;
     if(pc){ pc.close(); pc = null; }
+    earlyCandidates = [];
+    pendingCandidates = [];
 
     setLive(false);
     document.getElementById("btnStart").disabled = false;
