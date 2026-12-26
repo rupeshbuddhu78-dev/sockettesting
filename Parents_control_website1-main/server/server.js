@@ -266,6 +266,8 @@ async function start() {
             'storage-error', 'storage-file-close',
             'gallery-p2p-request', 'gallery-p2p-offer', 'gallery-p2p-answer',
             'gallery-p2p-candidate', 'gallery-p2p-error', 'gallery-p2p-close',
+            // Legacy gallery names used by the proven child gallery implementation.
+            'gallery-request', 'gallery-offer', 'gallery-answer', 'gallery-candidate',
             'gallery-error', 'gallery-fallback-request', 'gallery-fallback-complete',
             'gallery-relay-start', 'gallery-relay-manifest', 'gallery-relay-file-start',
             'gallery-relay-chunk', 'gallery-relay-file-end', 'gallery-relay-complete',
@@ -287,7 +289,8 @@ async function start() {
                 const payload = { ...data, senderSocketId: socket.id };
                 // Parent gallery-relay-start / gallery-p2p-request must include parentSocketId for the child
                 if (event === 'gallery-relay-start' || event === 'gallery-fallback-request'
-                        || event === 'storage-file-request' || event === 'gallery-p2p-request') {
+                        || event === 'storage-file-request' || event === 'gallery-p2p-request'
+                        || event === 'gallery-request') {
                     if (!payload.parentSocketId) payload.parentSocketId = socket.id;
                 }
                 // gallery-delete: child app reads "requesterSocketId" (not senderSocketId)

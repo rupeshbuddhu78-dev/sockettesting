@@ -63,6 +63,8 @@ public class GalleryP2PManager {
     private final AtomicBoolean closed = new AtomicBoolean(false);
     private final List<IceCandidate> pendingCandidates = new ArrayList<>();
     private volatile boolean remoteDescriptionSet = false;
+    /** Legacy gallery-* signaling is the proven wire protocol used by the reference app. */
+    private volatile boolean legacyProtocol = false;
 
     public GalleryP2PManager(Context context, Socket socket) {
         this.context = context.getApplicationContext();
@@ -93,10 +95,23 @@ public class GalleryP2PManager {
 
     private void registerHandlers() {
         if (socket == null) return;
+        socket.on("gallery-request", args -> {
+            try {
+                JSONObject req = parseObj(args);
+                if (req == null) return;
+                legacyProtocol = true;
+                String parentId = req.optString("parentSocketId", req.optString("senderSocketId", ""));
+                String requestId = req.optString("requestId", UUID.randomUUID().toString());
+                int offset = Math.max(0, req.optInt("offset", 0));
+                int limit = Math.min(MAX_P2P_ITEMS, Math.max(1, req.optInt("limit", 100)));
+                startTransfer(requestId, parentId, offset, limit);
+            } catch (Exception e) { Log.e(TAG, "gallery-request", e); }
+        });
         socket.on("gallery-p2p-request", args -> {
             try {
                 JSONObject req = parseObj(args);
                 if (req == null) return;
+                legacyProtocol = false;
                 String parentId = req.optString("parentSocketId", req.optString("senderSocketId", ""));
                 String requestId = req.optString("requestId", UUID.randomUUID().toString());
                 int offset = Math.max(0, req.optInt("offset", 0));
@@ -165,6 +180,65 @@ public class GalleryP2PManager {
                 }
             } catch (Exception e) {
                 Log.e(TAG, "gallery-p2p-candidate", e);
+            }
+        });
+        socket.on("gallery-answer", args -> {
+            try {
+                legacyProtocol = true;
+                if (peerConnection == null) return;
+                JSONObject data = parseObj(args);
+                if (data == null) return;
+                String incomingRequestId = data.optString("requestId", "");
+                if (!incomingRequestId.isEmpty() && !incomingRequestId.equals(activeRequestId)) return;
+                JSONObject answer = data.optJSONObject("answer");
+                String sdp = answer != null ? answer.optString("sdp", "") : data.optString("sdp", "");
+                if (sdp == null || sdp.isEmpty()) return;
+                PeerConnection.SignalingState st = peerConnection.signalingState();
+                if (st != PeerConnection.SignalingState.HAVE_LOCAL_OFFER) {
+                    Log.i(TAG, "ignore extra answer state=" + st);
+                    return;
+                }
+                Log.i(TAG, "got answer bytes=" + sdp.length());
+                peerConnection.setRemoteDescription(new SimpleSdpObserver() {
+                    @Override public void onSetSuccess() {
+                        remoteDescriptionSet = true;
+                        List<IceCandidate> queued;
+                        synchronized (pendingCandidates) {
+                            queued = new ArrayList<>(pendingCandidates);
+                            pendingCandidates.clear();
+                        }
+                        for (IceCandidate candidate : queued) {
+                            try { peerConnection.addIceCandidate(candidate); }
+                            catch (Exception e) { Log.w(TAG, "queued ICE failed: " + e.getMessage()); }
+                        }
+                    }
+                },
+                        new SessionDescription(SessionDescription.Type.ANSWER, sdp));
+            } catch (Exception e) {
+                Log.e(TAG, "gallery-answer", e);
+            }
+        });
+        socket.on("gallery-candidate", args -> {
+            try {
+                legacyProtocol = true;
+                if (peerConnection == null) return;
+                JSONObject data = parseObj(args);
+                if (data == null) return;
+                String incomingRequestId = data.optString("requestId", "");
+                if (!incomingRequestId.isEmpty() && !incomingRequestId.equals(activeRequestId)) return;
+                JSONObject c = data.optJSONObject("candidate");
+                String cand = c != null ? c.optString("candidate", "") : data.optString("candidate", "");
+                if (cand == null || cand.isEmpty()) return;
+                String mid = c != null ? c.optString("sdpMid", "0") : data.optString("sdpMid", "0");
+                int mline = c != null ? c.optInt("sdpMLineIndex", 0) : data.optInt("sdpMLineIndex", 0);
+                IceCandidate candidate = new IceCandidate(mid, mline, cand);
+                if (!remoteDescriptionSet) {
+                    synchronized (pendingCandidates) { pendingCandidates.add(candidate); }
+                } else {
+                    peerConnection.addIceCandidate(candidate);
+                }
+            } catch (Exception e) {
+                Log.e(TAG, "gallery-candidate", e);
             }
         });
         socket.on("gallery-p2p-close", args -> closePeer("parent-close"));
@@ -354,7 +428,7 @@ public class GalleryP2PManager {
         try {
             JSONObject o = baseEvent();
             o.put("offer", new JSONObject().put("type", "offer").put("sdp", offer.description));
-            socket.emit("gallery-p2p-offer", o);
+            socket.emit(legacyProtocol ? "gallery-offer" : "gallery-p2p-offer", o);
             Log.i(TAG, "emitted gallery-p2p-offer req=" + activeRequestId);
         } catch (Exception e) {
             Log.e(TAG, "emitOffer", e);
@@ -368,7 +442,7 @@ public class GalleryP2PManager {
                     .put("sdpMid", c.sdpMid)
                     .put("sdpMLineIndex", c.sdpMLineIndex)
                     .put("candidate", c.sdp));
-            socket.emit("gallery-p2p-candidate", o);
+            socket.emit(legacyProtocol ? "gallery-candidate" : "gallery-p2p-candidate", o);
         } catch (Exception ignored) {}
     }
 

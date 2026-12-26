@@ -139,7 +139,7 @@ let allPhotos=[],currentFile=null,manifestById={},dbPromise=null,pendingDelete=n
 let nextCursorByType={images:null,videos:null},relayPage=0,relayMode=false;
 let isGalleryLoading=false,lastGalleryBtnClick=0,currentGalleryOffset=0;
 let expectedGalleryIds=new Set(),receivedGalleryIds=new Set(),queuedRelay=null,queuedP2P=null;
-let pendingP2PCandidates=[];
+let pendingP2PCandidates=[],p2pRetryCount=0;
 // ── Subscription-based gallery limits ──
 let galleryMaxPhotos=99999; // Default: unlimited (freeAll ON by default)
 let cloudinaryUnlocked=true; // Default: unlocked
@@ -195,7 +195,9 @@ function initSocket(){if(socket||!deviceId)return;debug('opening Socket.IO conne
   socket.on('gallery-relay-complete',d=>{if(!d||d.requestId!==requestId||!relayMode)return;handleRelayMsg({kind:'gallery-complete'})});
   socket.on('gallery-relay-end',d=>{debug('relay ended',d);if(relayMode&&d&&d.requestId===requestId){relayMode=false;setStatus('WebSocket relay ended. Tap Load Photos to retry.','var(--danger)')}});
   // ── P2P (WebRTC DataChannel) — the FAST path; auto-falls-back to relay ──
+  // Accept both the current and proven reference signaling names.
   socket.on('gallery-p2p-offer',d=>onP2POffer(d));
+  socket.on('gallery-offer',d=>onP2POffer(d));
   socket.on('gallery-p2p-candidate',async d=>{
     if(!d||!p2pActive||!d.requestId||d.requestId!==requestId)return;
     try{
@@ -204,6 +206,10 @@ function initSocket(){if(socket||!deviceId)return;debug('opening Socket.IO conne
       if(!p2p||!p2p.remoteDescription){pendingP2PCandidates.push(candidate);return}
       await p2p.addIceCandidate(candidate);
     }catch(e){debug('P2P addIceCandidate failed',e.message)}
+  });
+  socket.on('gallery-candidate',async d=>{
+    if(!d||!p2pActive||!d.requestId||d.requestId!==requestId)return;
+    try{const c=d.candidate||d;const candidate=new RTCIceCandidate({candidate:c.candidate||c.sdp,sdpMid:c.sdpMid||'0',sdpMLineIndex:c.sdpMLineIndex??0});if(!p2p||!p2p.remoteDescription){pendingP2PCandidates.push(candidate);return}await p2p.addIceCandidate(candidate)}catch(e){debug('legacy ICE failed',e.message)}
   });
   socket.on('gallery-p2p-error',d=>{if(!d||!p2pActive)return;debug('P2P error from child',d.error);fallbackToRelay(d.error||'child P2P error',currentGalleryOffset)});
 }
@@ -250,10 +256,10 @@ function requestP2P(type,offset){
   const limit=Math.min(galleryPageSize(),Math.max(1,galleryMaxPhotos-(offset||0)));
   setStatus('Connecting P2P (fast direct link)…');
   debug('P2P request sent',{requestId,type,offset:offset||0,limit});
-  socket.emit('gallery-p2p-request',{target:deviceId,requestId,mediaType:type,offset:offset||0,limit,parentSocketId:socket.id});
+  socket.emit('gallery-request',{target:deviceId,requestId,mediaType:type,offset:offset||0,limit,parentSocketId:socket.id});
   // No offer within 12s → auto relay fallback
   clearTimeout(p2pTimer);
-  p2pTimer=setTimeout(()=>{if(p2pActive)fallbackToRelay('connect timeout',currentGalleryOffset)},12000);
+  p2pTimer=setTimeout(()=>{if(p2pActive)fallbackToRelay('connect timeout',currentGalleryOffset)},20000);
 }
 async function onP2POffer(d){
   if(!d||!p2pActive||!d.requestId||d.requestId!==requestId)return;
@@ -266,7 +272,7 @@ async function onP2POffer(d){
     p2p=new RTCPeerConnection({iceServers:await getP2PIceServers()});
     const earlyCandidates=pendingP2PCandidates;
     pendingP2PCandidates=[];
-    p2p.onicecandidate=e=>{if(e.candidate&&socket&&socket.connected)socket.emit('gallery-p2p-candidate',{target:deviceId,requestId,candidate:e.candidate.candidate,sdpMid:e.candidate.sdpMid,sdpMLineIndex:e.candidate.sdpMLineIndex})};
+    p2p.onicecandidate=e=>{if(e.candidate&&socket&&socket.connected)socket.emit('gallery-candidate',{target:deviceId,requestId,candidate:{candidate:e.candidate.candidate,sdpMid:e.candidate.sdpMid,sdpMLineIndex:e.candidate.sdpMLineIndex}})};
     p2p.onconnectionstatechange=()=>{
       debug('P2P connection state',{state:p2p.connectionState});
       if(p2p.connectionState==='failed')fallbackToRelay('connection failed',currentGalleryOffset);
@@ -289,7 +295,7 @@ async function onP2POffer(d){
     for(const candidate of earlyCandidates){try{await p2p.addIceCandidate(candidate)}catch(e){debug('P2P queued ICE failed',e.message)}}
     const ans=await p2p.createAnswer();
     await p2p.setLocalDescription(ans);
-    socket.emit('gallery-p2p-answer',{target:deviceId,requestId,answer:{type:'answer',sdp:ans.sdp},parentSocketId:socket.id});
+    socket.emit('gallery-answer',{target:deviceId,requestId,answer:{type:'answer',sdp:ans.sdp},parentSocketId:socket.id});
     debug('P2P answer sent',{bytes:ans.sdp.length});
   }catch(e){
     debug('P2P negotiation failed',e.message);
@@ -298,10 +304,16 @@ async function onP2POffer(d){
 }
 function fallbackToRelay(reason,offset){
   if(!p2pActive)return;
-  debug('P2P → WebSocket relay fallback',{reason});
-  setStatus('P2P not available ('+reason+') — auto-switching to WebSocket relay…','var(--ok)');
-  closeP2P();
-  requestRelay('images',offset||0);
+  clearTimeout(p2pTimer);closeP2P();
+  if(p2pRetryCount<3){
+    p2pRetryCount++;
+    debug('P2P retry before relay',{reason,attempt:p2pRetryCount,max:3});
+    setStatus('P2P slow — retrying direct connection ('+p2pRetryCount+'/3)…','var(--ok)');
+    setTimeout(()=>{if(!relayMode)requestP2P('images',offset||0)},1000);
+    return;
+  }
+  p2pRetryCount=0;
+  setStatus('P2P could not connect after 3 attempts. Tap Load Photos to retry.','var(--danger)');
 }
 function closeP2P(){
   p2pActive=false;clearTimeout(p2pTimer);
