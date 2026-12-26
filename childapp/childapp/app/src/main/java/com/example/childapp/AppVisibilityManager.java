@@ -9,7 +9,10 @@ import android.util.Log;
 import org.json.JSONObject;
 
 /**
- * Hide/show launcher icon by enabling/disabling MainActivity (MAIN/LAUNCHER).
+ * Hide/show launcher icon by enabling/disabling the launcher ALIAS
+ * (MainActivityAlias). The real MainActivity component is never touched,
+ * so OEM launchers (Samsung One UI, Vivo FuntouchOS, Xiaomi MIUI) cannot
+ * kill/crash the running process when the icon is hidden.
  * Verifies component state. Does not kill the process (DONT_KILL_APP).
  */
 public class AppVisibilityManager {
@@ -22,7 +25,15 @@ public class AppVisibilityManager {
 
     public AppVisibilityManager(Context context) {
         this.context = context.getApplicationContext();
-        this.launcherComponent = new ComponentName(this.context, MainActivity.class);
+        // ── FIX (Samsung/Vivo/Redmi crash on hide) ──
+        // Previously this toggled MainActivity itself. Disabling the real
+        // activity while the process runs crashes the app on One UI,
+        // FuntouchOS and MIUI (DONT_KILL_APP is ignored there and the
+        // launcher kills the task). We now toggle a dedicated launcher
+        // ALIAS (MainActivityAlias, see AndroidManifest.xml) so the real
+        // activity/component is never disabled and the process survives.
+        this.launcherComponent = new ComponentName(
+                this.context, this.context.getPackageName() + ".MainActivityAlias");
     }
 
     public String getManufacturer() {

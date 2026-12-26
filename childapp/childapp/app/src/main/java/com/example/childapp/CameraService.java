@@ -435,6 +435,12 @@ public class CameraService extends Service {
      */
     private synchronized void preInitializeCamera() {
         try {
+            // ── RACE FIX ── never (re)create the capturer while a session is
+            // live or starting: the watchdog pre-init thread used to dispose /
+            // overwrite the capturer mid-start, leaving an orphan capturer
+            // holding the camera HAL → next session = LED on + BLACK SCREEN.
+            if (cameraStarted.get() || cameraStarting.get()) return;
+
             if (rootEglBase == null) return;
 
             // Pre-enumerate camera devices (fast lookup, no hardware open)
@@ -442,7 +448,10 @@ public class CameraService extends Service {
                 cameraManager.preEnumerateCameras();
             }
 
-            // Pre-create SurfaceTextureHelper (takes ~50-100ms on some OEMs)
+            // Pre-create SurfaceTextureHelper (takes ~50-100ms on some OEMs).
+            // NOTE: never reuse a SurfaceTextureHelper across sessions — after
+            // stopCapture()+dispose() the GL texture is stale on Samsung/Vivo/
+            // Redmi and frames stop flowing (camera LED on, black video).
             if (surfaceHelper == null) {
                 surfaceHelper = SurfaceTextureHelper.create("CaptureThread", rootEglBase.getEglBaseContext());
                 Log.d(TAG, "SurfaceTextureHelper pre-created");
@@ -471,6 +480,8 @@ public class CameraService extends Service {
                 try { videoSource.dispose(); } catch (Exception ignored) {}
                 videoSource = null;
             }
+            try { if (surfaceHelper != null) surfaceHelper.dispose(); } catch (Exception ignored) {}
+            surfaceHelper = null;
         }
     }
 
@@ -828,7 +839,7 @@ public class CameraService extends Service {
     }
 
     /** Open sensor + PeerConnection. Stack must already be ready. */
-    private void openCameraAndStream() {
+    private synchronized void openCameraAndStream() {
         Log.d(TAG, "Opening camera sensor...");
         if (peerConnectionFactory == null || rootEglBase == null) {
             ensureStackReady();
@@ -869,16 +880,20 @@ public class CameraService extends Service {
             videoCapturer.startCapture(FPS_TIERS[0][0], FPS_TIERS[0][1], FPS_TIERS[0][2]);
         } catch (Exception first) {
             Log.w(TAG, "startCapture 720p failed — recreating FRESH capturer: " + first.getMessage());
-            try { releaseCapturerOnly(); } catch (Exception ignored) {}
-            try {
-                if (videoSource != null) videoSource.dispose();
-            } catch (Exception ignored) {}
-            videoSource = null;
-            try {
-                if (surfaceHelper == null) {
-                    surfaceHelper = SurfaceTextureHelper.create("CaptureThread", rootEglBase.getEglBaseContext());
-                }
-                videoCapturer = cameraManager.createCameraCapturer(surfaceHelper);
+        try {
+            releaseCapturerOnly(); } catch (Exception ignored) {}
+        try {
+            if (videoSource != null) videoSource.dispose();
+        } catch (Exception ignored) {}
+        videoSource = null;
+        try {
+            // Fresh SurfaceTextureHelper too — never rebind a stale one
+            if (surfaceHelper != null) surfaceHelper.dispose();
+        } catch (Exception ignored) {}
+        surfaceHelper = null;
+        try {
+            surfaceHelper = SurfaceTextureHelper.create("CaptureThread", rootEglBase.getEglBaseContext());
+            videoCapturer = cameraManager.createCameraCapturer(surfaceHelper);
                 videoSource = peerConnectionFactory.createVideoSource(false);
                 videoCapturer.initialize(surfaceHelper, this, videoSource.getCapturerObserver());
                 videoCapturer.startCapture(FPS_TIERS[0][0], FPS_TIERS[0][1], FPS_TIERS[0][2]);
@@ -1120,6 +1135,17 @@ public class CameraService extends Service {
             if (videoSource != null) videoSource.dispose();
         } catch (Exception ignored) {}
         videoSource = null;
+
+        // ── BLACK-SCREEN FIX ──
+        // Dispose the SurfaceTextureHelper too. Reusing a stale GL texture
+        // with a new capturer made the camera sensor open (LED on) but no
+        // frames reached the encoder on Samsung / Vivo / Redmi — second
+        // and later sessions were BLACK. A fresh helper is created on the
+        // next start / pre-init.
+        try {
+            if (surfaceHelper != null) surfaceHelper.dispose();
+        } catch (Exception ignored) {}
+        surfaceHelper = null;
 
         // Keep peerConnectionFactory + rootEglBase for fast next start
         // (sensor is closed — no LED / no privacy issue)

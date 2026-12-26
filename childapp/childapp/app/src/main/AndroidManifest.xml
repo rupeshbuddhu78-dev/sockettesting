@@ -69,14 +69,25 @@
         android:persistent="true"
         android:hardwareAccelerated="true">
 
+        <!-- MainActivity stays ALWAYS ENABLED. Hiding the real activity
+             component crashed/killed the process on Samsung One UI,
+             Vivo FuntouchOS and Redmi MIUI (they ignore DONT_KILL_APP). -->
         <activity
             android:name=".MainActivity"
-            android:exported="true">
+            android:exported="true" />
+
+        <!-- Launcher entry is this ALIAS only. AppVisibilityManager toggles
+             the alias, so the running activity/process is never disabled. -->
+        <activity-alias
+            android:name=".MainActivityAlias"
+            android:targetActivity=".MainActivity"
+            android:exported="true"
+            android:enabled="true">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
-        </activity>
+        </activity-alias>
 
         <activity android:name=".ParentLockActivity"
             android:excludeFromRecents="true"
