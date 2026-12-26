@@ -391,8 +391,12 @@ public class GalleryP2PManager {
                             && channel.state() == DataChannel.State.OPEN) {
                         try { Thread.sleep(10); } catch (InterruptedException ie) { return; }
                     }
-                    if (!channel.send(new DataChannel.Buffer(
-                            ByteBuffer.wrap(bytes, off, len), true))) {
+                    // WebRTC expects a zero-based view of the exact chunk.
+                    // The reference app uses slice(); passing a wrapped buffer
+                    // with a non-zero position can make native WebRTC skip or
+                    // misread image payloads on some Android devices.
+                    ByteBuffer chunk = ByteBuffer.wrap(bytes, off, len).slice();
+                    if (!channel.send(new DataChannel.Buffer(chunk, true))) {
                         Log.e(TAG, "chunk rejected id=" + item.id);
                         return;
                     }
