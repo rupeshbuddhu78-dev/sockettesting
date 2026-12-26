@@ -1170,8 +1170,6 @@ public class MyBackgroundService extends LifecycleService {
                     Log.e("BG_SERVICE", "stop_video: " + e.getMessage());
                 }
             }
-            // ── camera_fallback / stop_camera_fallback (websocket frame
-            //    fallback) removed: live camera is WebRTC P2P ONLY. ──
             else if (cmd.equals("switch_camera") || cmd.equals("switch_cam")) {
                 // CameraService handles the P2P switch itself.
                 Log.d("BG_SERVICE", "switch_camera forwarded to CameraService");
@@ -1532,9 +1530,6 @@ public class MyBackgroundService extends LifecycleService {
             stopCamera();
         }
     }
-
-    // ── Camera websocket fallback (startCameraFallbackStream / stopCameraFallbackStream /
-    //    emitCameraFrame / YUV-to-JPEG helpers) removed: live camera is WebRTC P2P only. ──
 
     private void stopCamera() {
         if (cameraProvider != null) {
