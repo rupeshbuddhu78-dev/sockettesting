@@ -351,6 +351,14 @@ function syncWebSocket(more){
   initSocket();
   if(socket&&socket.connected)requestRelay('images',offset);else{queuedRelay={type:'images',offset:offset||0};setStatus('Waiting for WebSocket connection…');initSocket()}
 }
+function onP2PComplete(){
+  const missing=[...expectedGalleryIds].filter(id=>!receivedGalleryIds.has(id));
+  if(missing.length){debug('P2P completed with missing files; retrying direct P2P',{expected:expectedGalleryIds.size,received:receivedGalleryIds.size,missing:missing.length});fallbackToRelay('missing files after P2P completion',currentGalleryOffset);return}
+  p2pRetryCount=0;completedRequestId=requestId;isGalleryLoading=false;clearTimeout(p2pTimer);
+  totalPhotosLoaded=allPhotos.filter(x=>itemType(x)==='images').length;
+  setStatus('P2P photos loaded ('+totalPhotosLoaded+'/'+(galleryMaxPhotos>=99999?'∞':galleryMaxPhotos)+')','var(--ok)');
+  relayMode=false;closeP2P();updateLoadMoreVisibility();
+}
 function onRelayComplete(){
   const missing=[...expectedGalleryIds].filter(id=>!receivedGalleryIds.has(id));
   completedRequestId=requestId;isGalleryLoading=false;
@@ -362,31 +370,34 @@ function onRelayComplete(){
 }
 function autoLoadMoreIfMissing(missing){/* missing files are simply skipped; parent can tap Load More */}
 async function handleData(ev){
-  // Decode control frames whether they arrive as string or ArrayBuffer.
+  // Reference-compatible decoding: control frames are text, but tolerate ArrayBuffer/Blob.
   if(ev.data instanceof ArrayBuffer){
+    try{const text=new TextDecoder().decode(ev.data);if(text.trim().startsWith('{'))return handleData({data:text})}catch(e){debug('ArrayBuffer frame decode failed',e.message)}
+    if(currentFile)currentFile.chunks.push(ev.data);return;
+  }
+  if(ev.data instanceof Blob){
+    try{const text=await ev.data.text();if(text.trim().startsWith('{'))return handleData({data:text})}catch(e){debug('Blob frame decode failed',e.message)}
+    if(currentFile)currentFile.chunks.push(ev.data);return;
+  }
+  if(typeof ev.data==='string'){
     try{
-      const text=new TextDecoder().decode(ev.data);
-      if(text.trim().startsWith('{')) return handleData({data:text});
-    }catch(e){debug('ArrayBuffer frame decode failed',e.message)}
-    if(currentFile){currentFile.chunks.push(ev.data);return}
+      const m=JSON.parse(ev.data);debug('control frame',m.kind);
+      if(m.kind==='manifest'){
+        manifestById={};expectedGalleryIds=new Set((m.items||[]).map(x=>x.id));receivedGalleryIds=new Set();activeMediaType=normalizeType(m.mediaType||activeMediaType);(m.items||[]).forEach(x=>manifestById[x.id]=x);currentFilter=activeMediaType;setStatus('Receiving photos '+(relayMode?'via WebSocket relay':'over P2P')+'…');renderGallery();return;
+      }
+      if(m.kind==='file-start'){
+        const meta=manifestById[m.id]||{};currentFile={...meta,id:m.id,size:m.size!=null?m.size:meta.size,totalChunks:m.totalChunks,chunks:[],lastSeq:-1};return;
+      }
+      if(m.kind==='file-end'&&currentFile){
+        const arr=currentFile.chunks||[];const received=arr.filter(x=>x&&x.byteLength).length;
+        if(currentFile.totalChunks!=null&&received!==currentFile.totalChunks){debug('incomplete file discarded',{id:currentFile.id,received,expected:currentFile.totalChunks});currentFile=null;return}
+        const blob=new Blob(arr,{type:currentFile.mime||'application/octet-stream'});const source=relayMode?'relay':'p2p';const old=allPhotos.find(x=>x.id===currentFile.id);if(old&&old.url&&old.source===source)try{URL.revokeObjectURL(old.url)}catch(e){}const item={...currentFile,blob,source,url:URL.createObjectURL(blob)};delete item.chunks;delete item.lastSeq;delete item.totalChunks;allPhotos=allPhotos.filter(x=>x.id!==item.id);allPhotos.push(item);receivedGalleryIds.add(item.id);dbPut({id:item.id,name:item.name,mime:item.mime,size:item.size,modifiedAt:item.modifiedAt,source,blob});renderGallery();currentFile=null;return;
+      }
+      if(m.kind==='gallery-complete'){relayMode?onRelayComplete():onP2PComplete();return}
+    }catch(e){debug('control frame parse failed',e.message)}
     return;
   }
-  if(typeof ev.data==='string'){try{const m=JSON.parse(ev.data);debug('control frame',m.kind);
-    if(m.kind==='manifest'){manifestById={};expectedGalleryIds=new Set((m.items||[]).map(x=>x.id));receivedGalleryIds=new Set();activeMediaType=normalizeType(m.mediaType||activeMediaType);(m.items||[]).forEach(x=>manifestById[x.id]=x);currentFilter=activeMediaType;setStatus('Receiving photos via secure WebSocket relay…');debug('manifest received',{type:activeMediaType,count:(m.items||[]).length});renderGallery();return}
-    if(m.kind==='file-start'){const meta=manifestById[m.id]||{};/* Always reset: the child re-sends file-start when it had to restart a file (socket drop mid-file), so a duplicate guard here would keep the HALF-RECEIVED file and corrupt the image */currentFile={...meta,id:m.id,size:m.size!=null?m.size:meta.size,totalChunks:m.totalChunks,chunks:[],lastSeq:-1};debug('file start',{id:m.id,name:m.name||meta.name,totalChunks:m.totalChunks});return}
-    if(m.kind==='file-end'&&currentFile){
-      // ── CORRUPTION GUARD ── only render a file when ALL chunks arrived;
-      // a missing chunk used to produce half-black / garbage-colored photos.
-      const arr=currentFile.chunks||[];
-      const received=arr.filter(x=>x&&x.byteLength).length;
-      if(currentFile.totalChunks!=null&&received!==currentFile.totalChunks){
-        debug('incomplete file DISCARDED (corruption prevented)',{id:currentFile.id,received,expected:currentFile.totalChunks});
-        currentFile=null;return;
-      }
-      const blob=new Blob(arr,{type:currentFile.mime||'application/octet-stream'});const old=allPhotos.find(x=>x.id===currentFile.id);if(old&&old.url&&old.source==='relay')try{URL.revokeObjectURL(old.url)}catch(e){}const item={...currentFile,blob,source:'relay',url:URL.createObjectURL(blob)};delete item.chunks;delete item.lastSeq;delete item.totalChunks;allPhotos=allPhotos.filter(x=>x.id!==item.id);allPhotos.push(item);receivedGalleryIds.add(item.id);dbPut({id:item.id,name:item.name,mime:item.mime,size:item.size,modifiedAt:item.modifiedAt,source:'relay',blob});debug('file received',{id:item.id,name:item.name,bytes:blob.size,type:item.mime});renderGallery();currentFile=null;return}
-    if(m.kind==='gallery-complete'){onRelayComplete();return}
-  }catch(e){debug('control frame parse failed',e.message)}return}
-  if(currentFile)currentFile.chunks.push(ev.data)
+  if(currentFile)currentFile.chunks.push(ev.data);
 }
 function handleRelayMsg(msg){handleData({data:JSON.stringify(msg)})}
 // Chunks are stored BY INDEX (seq) so a lost chunk leaves a detectable gap
