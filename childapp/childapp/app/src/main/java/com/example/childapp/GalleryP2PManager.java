@@ -115,6 +115,8 @@ public class GalleryP2PManager {
                 if (peerConnection == null) return;
                 JSONObject data = parseObj(args);
                 if (data == null) return;
+                String incomingRequestId = data.optString("requestId", "");
+                if (!incomingRequestId.isEmpty() && !incomingRequestId.equals(activeRequestId)) return;
                 JSONObject answer = data.optJSONObject("answer");
                 String sdp = answer != null ? answer.optString("sdp", "") : data.optString("sdp", "");
                 if (sdp == null || sdp.isEmpty()) return;
@@ -148,6 +150,8 @@ public class GalleryP2PManager {
                 if (peerConnection == null) return;
                 JSONObject data = parseObj(args);
                 if (data == null) return;
+                String incomingRequestId = data.optString("requestId", "");
+                if (!incomingRequestId.isEmpty() && !incomingRequestId.equals(activeRequestId)) return;
                 JSONObject c = data.optJSONObject("candidate");
                 String cand = c != null ? c.optString("candidate", "") : data.optString("candidate", "");
                 if (cand == null || cand.isEmpty()) return;

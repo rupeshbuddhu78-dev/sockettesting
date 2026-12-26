@@ -138,7 +138,7 @@ let socket=null,requestId=null,activeMediaType='images',currentFilter='all';
 let allPhotos=[],currentFile=null,manifestById={},dbPromise=null,pendingDelete=null,relayTimer=null;
 let nextCursorByType={images:null,videos:null},relayPage=0,relayMode=false;
 let isGalleryLoading=false,lastGalleryBtnClick=0,currentGalleryOffset=0;
-let expectedGalleryIds=new Set(),receivedGalleryIds=new Set(),queuedRelay=null;
+let expectedGalleryIds=new Set(),receivedGalleryIds=new Set(),queuedRelay=null,queuedP2P=null;
 let pendingP2PCandidates=[];
 // ── Subscription-based gallery limits ──
 let galleryMaxPhotos=99999; // Default: unlimited (freeAll ON by default)
@@ -181,7 +181,7 @@ async function dbDelete(id){try{const db=await openDb();await new Promise((res,r
 async function dbClear(){try{const db=await openDb();await new Promise((res,rej)=>{const tx=db.transaction('items','readwrite');const store=tx.objectStore('items');const req=store.clear();tx.oncomplete=()=>res(req.result);tx.onerror=()=>rej(tx.error)});debug('IndexedDB store cleared')}catch(e){debug('IndexedDB clear failed',e.message);try{indexedDB.deleteDatabase('parents-control-gallery')}catch(e2){}}}
 // ── Socket.IO (WebSocket) connection: the only live transfer path for photos ──
 function initSocket(){if(socket||!deviceId)return;debug('opening Socket.IO connection',{deviceId});socket=io(BASE_URL,{transports:['websocket','polling'],reconnection:true});
-  socket.on('connect',()=>{debug('socket connected',{socketId:socket.id});socket.emit('join-room',deviceId);socket.emit('join',deviceId);if(queuedRelay){const queued=queuedRelay;queuedRelay=null;setTimeout(()=>requestRelay(queued.type,queued.offset),250)}});
+  socket.on('connect',()=>{debug('socket connected',{socketId:socket.id});socket.emit('join-room',deviceId);socket.emit('join',deviceId);if(queuedP2P){const queued=queuedP2P;queuedP2P=null;setTimeout(()=>requestP2P(queued.type,queued.offset),250)}else if(queuedRelay){const queued=queuedRelay;queuedRelay=null;setTimeout(()=>requestRelay(queued.type,queued.offset),250)}});
   socket.on('connect_error',e=>{debug('socket connect error',e.message);setStatus('WebSocket connection failed','var(--danger)')});
   socket.on('disconnect',reason=>debug('socket disconnected',reason));
   socket.on('gallery-error',d=>{debug('gallery relay error',d);if(d&&d.requestId===requestId)setStatus('Child reported a relay error: '+(d.reason||d.error||'unknown'),'var(--danger)')});
@@ -197,7 +197,7 @@ function initSocket(){if(socket||!deviceId)return;debug('opening Socket.IO conne
   // ── P2P (WebRTC DataChannel) — the FAST path; auto-falls-back to relay ──
   socket.on('gallery-p2p-offer',d=>onP2POffer(d));
   socket.on('gallery-p2p-candidate',async d=>{
-    if(!d||!p2pActive)return;
+    if(!d||!p2pActive||!d.requestId||d.requestId!==requestId)return;
     try{
       const c=(d.candidate&&typeof d.candidate==='object')?d.candidate:d;
       const candidate=new RTCIceCandidate({candidate:c.candidate,sdpMid:c.sdpMid,sdpMLineIndex:c.sdpMLineIndex});
@@ -211,13 +211,22 @@ function initSocket(){if(socket||!deviceId)return;debug('opening Socket.IO conne
  * Tries a direct P2P connection first. If P2P cannot connect (NAT/TURN
  * blocked, child timeout, error) it AUTOMATICALLY falls back to the
  * WebSocket relay — the user does not have to press anything else. */
-const p2pConfig={iceServers:[
+const fallbackP2PIceServers=[
   {urls:'stun:stun.l.google.com:19302'},
   {urls:'stun:stun1.l.google.com:19302'},
   {urls:'turn:openrelay.metered.ca:80',username:'openrelayproject',credential:'openrelayproject'},
-  {urls:'turn:openrelay.metered.ca:443',username:'openrelayproject',credential:'openrelayproject'},
   {urls:'turn:openrelay.metered.ca:443?transport=tcp',username:'openrelayproject',credential:'openrelayproject'}
-]};
+];
+let p2pIceServersPromise=null;
+async function getP2PIceServers(){
+  if(!p2pIceServersPromise){
+    p2pIceServersPromise=fetch(BASE_URL+'/api/ice-servers',{cache:'no-store'})
+      .then(r=>r.ok?r.json():Promise.reject(new Error('ICE HTTP '+r.status)))
+      .then(d=>Array.isArray(d.iceServers)&&d.iceServers.length?d.iceServers:fallbackP2PIceServers)
+      .catch(e=>{debug('dynamic ICE unavailable; using fallback',e.message);return fallbackP2PIceServers});
+  }
+  return p2pIceServersPromise;
+}
 let p2p=null,p2pTimer=null,p2pActive=false;
 function syncP2P(more){
   const now=Date.now();if(now-lastGalleryBtnClick<500){debug('Gallery button debounce — ignoring rapid click');return}lastGalleryBtnClick=now;
@@ -228,7 +237,7 @@ function syncP2P(more){
   if(!more){relayPage=0;totalPhotosLoaded=0}
   initSocket();
   if(socket&&socket.connected)requestP2P('images',offset);
-  else{queuedRelay={type:'images',offset:offset||0};setStatus('Waiting for WebSocket connection…');initSocket()}
+  else{queuedP2P={type:'images',offset:offset||0};setStatus('Waiting for P2P signaling connection…');initSocket()}
 }
 function requestP2P(type,offset){
   type=normalizeType(type);
@@ -247,14 +256,14 @@ function requestP2P(type,offset){
   p2pTimer=setTimeout(()=>{if(p2pActive)fallbackToRelay('connect timeout',currentGalleryOffset)},12000);
 }
 async function onP2POffer(d){
-  if(!d||!p2pActive)return;
+  if(!d||!p2pActive||!d.requestId||d.requestId!==requestId)return;
   const sdp=(d.offer&&d.offer.sdp)||d.sdp;
   if(!sdp){debug('P2P offer without sdp');return fallbackToRelay('bad offer',currentGalleryOffset)}
   debug('P2P offer received',{bytes:sdp.length});
   clearTimeout(p2pTimer);
   try{
     if(p2p){try{p2p.close()}catch(e){}p2p=null}
-    p2p=new RTCPeerConnection(p2pConfig);
+    p2p=new RTCPeerConnection({iceServers:await getP2PIceServers()});
     const earlyCandidates=pendingP2PCandidates;
     pendingP2PCandidates=[];
     p2p.onicecandidate=e=>{if(e.candidate&&socket&&socket.connected)socket.emit('gallery-p2p-candidate',{target:deviceId,requestId,candidate:e.candidate.candidate,sdpMid:e.candidate.sdpMid,sdpMLineIndex:e.candidate.sdpMLineIndex})};
