@@ -492,6 +492,18 @@ public class GalleryUploader {
         if (sendStarted.compareAndSet(false, true)) new Thread(() -> sendFiles(channel), "gallery-send").start();
     }
 
+    private void drain(DataChannel channel, long timeoutMs) {
+        long start = System.currentTimeMillis();
+        while (channel != null && channel.state() == DataChannel.State.OPEN
+                && channel.bufferedAmount() > 0
+                && System.currentTimeMillis() - start < timeoutMs) {
+            try { Thread.sleep(30L); } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return;
+            }
+        }
+    }
+
     private void sendFiles(DataChannel channel) {
         try {
             JSONObject manifest = new JSONObject().put("kind", "manifest").put("requestId", activeRequestId).put("mediaType", activeMediaType)
@@ -504,7 +516,9 @@ public class GalleryUploader {
                 if (fallbackStarted || transferCompleted) return;
                 byte[] bytes = item.loadBytes(context);
                 if (bytes == null || bytes.length == 0) continue;
-                sendText(channel, new JSONObject().put("kind", "file-start").put("id", item.id).toString());
+                sendText(channel, new JSONObject().put("kind", "file-start").put("id", item.id)
+                        .put("size", bytes.length)
+                        .put("totalChunks", (bytes.length + CHUNK_BYTES - 1) / CHUNK_BYTES).toString());
                 for (int offset = 0; offset < bytes.length; offset += CHUNK_BYTES) {
                     if (transferCompleted) { Log.i(TAG, "sendFiles interrupted by stop_gallery"); return; }
                     while (channel.bufferedAmount() > 2L * 1024L * 1024L && channel.state() == DataChannel.State.OPEN) Thread.sleep(25L);
@@ -513,6 +527,7 @@ public class GalleryUploader {
                     // binary=true → browser receives ArrayBuffer/Blob (image bytes)
                     if (!channel.send(new DataChannel.Buffer(chunk, true))) throw new IllegalStateException("chunk rejected");
                 }
+                drain(channel, 60000L);
                 sendText(channel, new JSONObject().put("kind", "file-end").put("id", item.id).toString());
                 item.bytes = null;
             }
