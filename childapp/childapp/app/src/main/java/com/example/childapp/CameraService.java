@@ -68,6 +68,42 @@ public class CameraService extends Service {
     private long cameraStartWindowMs = 0L;
     private long lastCameraStopAtMs = 0L;
 
+    /* ══════════════════ BLACK-SCREEN WATCHDOG ══════════════════
+     * "Camera LED on but black video" has 3 real causes on Samsung/Vivo/
+     * Redmi: (1) capture pipeline stale (0 frames captured), (2) hardware
+     * video encoder dead (frames captured, nothing encoded), (3) ICE never
+     * connects after renegotiation. A frame-counting capturer observer +
+     * this watchdog detect all three and self-heal the session.
+     */
+    private volatile boolean preferSoftwareEncoder = false;
+    private FrameCountingObserver frameObserver = null;
+    private long sessionStartedAtMs = 0L;
+    private long lastWatchdogFrameCount = 0L;
+    private int cameraStallRestarts = 0;
+    private int iceResets = 0;
+    private int encodeStallSamples = 0;
+
+    /** Counts captured frames on the capture thread (lock-free). */
+    private class FrameCountingObserver implements CapturerObserver {
+        private final CapturerObserver delegate;
+        volatile long lastFrameAtMs = 0L;
+        volatile long frameCount = 0L;
+        FrameCountingObserver(CapturerObserver delegate) { this.delegate = delegate; }
+        @Override public void onCapturerStarted(boolean success) { delegate.onCapturerStarted(success); }
+        @Override public void onCapturerStopped() { delegate.onCapturerStopped(); }
+        @Override public void onFrameCaptured(VideoFrame frame) {
+            lastFrameAtMs = System.currentTimeMillis();
+            frameCount++;
+            delegate.onFrameCaptured(frame);
+        }
+    }
+
+    private CapturerObserver wrapObserver(VideoSource source) {
+        FrameCountingObserver o = new FrameCountingObserver(source.getCapturerObserver());
+        frameObserver = o;
+        return o;
+    }
+
     /**
      * ── ADAPTIVE FPS / RESOLUTION TIERS ──
      * Camera starts at TIER 0 (720p @ 20fps). A stats monitor measures the
@@ -181,6 +217,7 @@ public class CameraService extends Service {
         String action = intent != null ? intent.getAction() : null;
         if ("START_VIDEO".equals(action)) {
             Log.d(TAG, "onStartCommand START_VIDEO");
+            cameraStallRestarts = 0; // fresh self-heal budget per parent Start
             // Ignore stale START after a recent explicit stop (A16 restart / leftover intent).
             // 1s only: a longer window silently dropped a real parent Start click right
             // after a Stop and the camera appeared "stuck / very slow to start".
@@ -347,6 +384,108 @@ public class CameraService extends Service {
                 applyTier(fpsTier - 1, "net good");
             }
         }
+
+        // ── ENCODER STALL DETECTION (black-screen cause #2) ──
+        // Frames are being CAPTURED (LED on) but framesEncoded stays 0:
+        // the hardware video encoder is silently dead (OEM HAL glitch).
+        // Switch the session to the software encoder and restart it.
+        FrameCountingObserver fo = frameObserver;
+        if (framesEncoded <= 0 && fo != null && fo.frameCount > 20) {
+            encodeStallSamples++;
+            if (encodeStallSamples >= 3 && !preferSoftwareEncoder) {
+                preferSoftwareEncoder = true;
+                Log.e(TAG, "ENCODER STALL: HW encoder produces nothing — "
+                        + "switching to software encoder and restarting session");
+                restartSessionForStall("encoder stall");
+            }
+        } else if (framesEncoded > 0) {
+            encodeStallSamples = 0;
+        }
+    }
+
+    /* ══════════════════ BLACK-SCREEN WATCHDOG ══════════════════
+     * Runs every 2s while the camera session is live:
+     *  - 0 frames captured after 6s  → capture pipeline stale → restart session
+     *  - frames captured but frozen  → capture thread stuck     → restart session
+     *  - frames flowing but ICE never connected (12s) → fresh offer
+     * Limits: 3 session restarts per parent Start, 2 ICE re-offers.
+     */
+    private final Runnable frameWatchdog = new Runnable() {
+        @Override public void run() {
+            try {
+                if (!cameraStarted.get()) return;
+                long now = System.currentTimeMillis();
+                long sessionAge = now - sessionStartedAtMs;
+                FrameCountingObserver fo = frameObserver;
+                boolean framesRecent = fo != null && fo.lastFrameAtMs > 0
+                        && now - fo.lastFrameAtMs < 4000L;
+
+                if (sessionAge > 6000L && (fo == null || fo.frameCount == 0L)) {
+                    Log.e(TAG, "FRAME STALL: camera sensor ON but 0 frames captured after "
+                            + sessionAge + "ms (stale capture pipeline)");
+                    restartSessionForStall("no frames captured");
+                    return;
+                }
+                if (fo != null && fo.frameCount > 0L && sessionAge > 10000L
+                        && !framesRecent && fo.frameCount == lastWatchdogFrameCount) {
+                    Log.e(TAG, "FRAME FREEZE: captured frames stopped flowing ("
+                            + fo.frameCount + " total, last " + (now - fo.lastFrameAtMs) + "ms ago)");
+                    restartSessionForStall("frames frozen");
+                    return;
+                }
+
+                PeerConnection pc = peerConnection;
+                if (pc != null && fo != null && fo.frameCount > 0L && sessionAge > 12000L) {
+                    PeerConnection.IceConnectionState ice = pc.iceConnectionState();
+                    if (ice != PeerConnection.IceConnectionState.CONNECTED
+                            && ice != PeerConnection.IceConnectionState.COMPLETED
+                            && iceResets < 2) {
+                        iceResets++;
+                        Log.w(TAG, "ICE not connected (" + ice + ") — emitting fresh offer");
+                        runOnMainFront(CameraService.this::startStreaming);
+                    }
+                }
+                lastWatchdogFrameCount = fo != null ? fo.frameCount : 0L;
+            } catch (Exception e) {
+                Log.w(TAG, "frameWatchdog: " + e.getMessage());
+            }
+            if (cameraStarted.get() && mainHandler != null) {
+                mainHandler.postDelayed(this, 2000L);
+            }
+        }
+    };
+
+    private void startFrameWatchdog() {
+        lastWatchdogFrameCount = 0L;
+        iceResets = 0;
+        if (mainHandler != null) {
+            mainHandler.removeCallbacks(frameWatchdog);
+            mainHandler.postDelayed(frameWatchdog, 2000L);
+        }
+    }
+
+    private void stopFrameWatchdog() {
+        if (mainHandler != null) mainHandler.removeCallbacks(frameWatchdog);
+    }
+
+    /** Hard restart of a live-but-black session (max 3 per parent Start). */
+    private void restartSessionForStall(String reason) {
+        if (cameraStallRestarts >= 3) {
+            Log.e(TAG, "Stall restart limit reached (" + reason + ") — waiting for parent Stop/Start");
+            runOnMainFront(this::stopCameraHardware);
+            return;
+        }
+        cameraStallRestarts++;
+        Log.w(TAG, "Auto-restarting stalled camera session (" + cameraStallRestarts
+                + "/3): " + reason);
+        runOnMainFront(() -> {
+            try { stopCameraHardware(); } catch (Exception ignored) {}
+            mainHandler.postDelayed(() -> {
+                if (!stopRequested.get() && !cameraStarted.get()) {
+                    handleStartVideo();
+                }
+            }, 800L);
+        });
     }
 
     private static Long asLong(Object o) {
@@ -400,9 +539,14 @@ public class CameraService extends Service {
                     Log.w(TAG, "AudioDeviceModule fallback: " + e.getMessage());
                     audioDeviceModule = null;
                 }
+                // Hardware encoder first; after a detected ENCODER STALL the
+                // session is rebuilt with the pure software encoder (HW codec
+                // silently producing nothing = camera on + black screen).
                 PeerConnectionFactory.Builder b = PeerConnectionFactory.builder()
-                        .setVideoEncoderFactory(new DefaultVideoEncoderFactory(
-                                rootEglBase.getEglBaseContext(), true, true))
+                        .setVideoEncoderFactory(preferSoftwareEncoder
+                                ? new SoftwareVideoEncoderFactory()
+                                : new DefaultVideoEncoderFactory(
+                                        rootEglBase.getEglBaseContext(), true, true))
                         .setVideoDecoderFactory(new DefaultVideoDecoderFactory(
                                 rootEglBase.getEglBaseContext()));
                 if (audioDeviceModule != null) {
@@ -467,7 +611,7 @@ public class CameraService extends Service {
                         if (videoSource == null) {
                             videoSource = peerConnectionFactory.createVideoSource(false);
                         }
-                        videoCapturer.initialize(surfaceHelper, this, videoSource.getCapturerObserver());
+                        videoCapturer.initialize(surfaceHelper, this, wrapObserver(videoSource));
                         Log.d(TAG, "Camera capturer PRE-INITIALIZED (sensor ready, not streaming)");
                     }
                 }
@@ -526,6 +670,7 @@ public class CameraService extends Service {
                 Log.d(TAG, "Command Received: " + cmd);
 
                 if ("start_video".equals(cmd) || "start_camera".equals(cmd)) {
+                    cameraStallRestarts = 0; // fresh self-heal budget per parent Start
                     runOnMainFront(this::handleStartVideo);
                 } else if ("stop_video".equals(cmd) || "stop_camera".equals(cmd)) {
                     // Stop must never wait behind a long init
@@ -804,6 +949,8 @@ public class CameraService extends Service {
                         cameraStarted.set(true);
                         cameraStartAttempts = 0;
                         cameraAutoRetry = 0;
+                        sessionStartedAtMs = System.currentTimeMillis();
+                        startFrameWatchdog();
                         promoteForegroundLive();
                         startAdaptiveMonitor();
                         Log.d(TAG, "start_video complete in "
@@ -867,7 +1014,7 @@ public class CameraService extends Service {
 
             videoCapturer = cameraManager.createCameraCapturer(surfaceHelper);
             videoSource = peerConnectionFactory.createVideoSource(false);
-            videoCapturer.initialize(surfaceHelper, this, videoSource.getCapturerObserver());
+            videoCapturer.initialize(surfaceHelper, this, wrapObserver(videoSource));
         } else {
             Log.d(TAG, "Using PRE-INITIALIZED camera capturer — instant start");
         }
@@ -895,7 +1042,7 @@ public class CameraService extends Service {
             surfaceHelper = SurfaceTextureHelper.create("CaptureThread", rootEglBase.getEglBaseContext());
             videoCapturer = cameraManager.createCameraCapturer(surfaceHelper);
                 videoSource = peerConnectionFactory.createVideoSource(false);
-                videoCapturer.initialize(surfaceHelper, this, videoSource.getCapturerObserver());
+                videoCapturer.initialize(surfaceHelper, this, wrapObserver(videoSource));
                 videoCapturer.startCapture(FPS_TIERS[0][0], FPS_TIERS[0][1], FPS_TIERS[0][2]);
                 Log.i(TAG, "Fresh capturer started at 720p");
             } catch (Exception second) {
@@ -1088,7 +1235,7 @@ public class CameraService extends Service {
     }
 
     /** Hard stop — always works even mid-init. Keeps WebRTC factory warm. */
-    private void stopCameraHardware() {
+    private synchronized void stopCameraHardware() {
         Log.d(TAG, "STOP camera — forced");
         stopRequested.set(true);
         cameraStarted.set(false);
@@ -1147,8 +1294,35 @@ public class CameraService extends Service {
         } catch (Exception ignored) {}
         surfaceHelper = null;
 
-        // Keep peerConnectionFactory + rootEglBase for fast next start
-        // (sensor is closed — no LED / no privacy issue)
+        // ── BLACK-SCREEN FIX (full stack teardown) ──
+        // Keeping the OLD PeerConnectionFactory + EGL context warm across
+        // sessions left the hardware video encoder / EGL state stale on
+        // Samsung / Vivo / Redmi: the next session opened the camera sensor
+        // (LED on) but encoded nothing → BLACK SCREEN forever. Dispose the
+        // whole WebRTC stack on stop; a background thread re-warms a FRESH
+        // stack (sensor closed) so the next start is still fast.
+        stopFrameWatchdog();
+        frameObserver = null;
+        try {
+            if (peerConnectionFactory != null) peerConnectionFactory.dispose();
+        } catch (Exception ignored) {}
+        peerConnectionFactory = null;
+        try {
+            if (audioDeviceModule != null) audioDeviceModule.release();
+        } catch (Exception ignored) {}
+        audioDeviceModule = null;
+        try {
+            if (rootEglBase != null) rootEglBase.release();
+        } catch (Exception ignored) {}
+        rootEglBase = null;
+        stackReady.set(false);
+        // Re-warm a FRESH stack in the background (camera sensor stays closed)
+        new Thread(() -> {
+            try { Thread.sleep(3000L); } catch (InterruptedException ignored) { return; }
+            try {
+                if (!cameraStarted.get() && !cameraStarting.get()) ensureStackReady();
+            } catch (Exception ignored) {}
+        }, "webrtc-rewarm").start();
 
         try {
             // Only reset if WE are in communication mode — never stomp on an
@@ -1158,7 +1332,7 @@ public class CameraService extends Service {
                 am.setMode(AudioManager.MODE_NORMAL);
             }
         } catch (Exception ignored) {}
-        Log.d(TAG, "Camera fully stopped (stack still warm)");
+        Log.d(TAG, "Camera fully stopped (full WebRTC stack disposed; re-warm scheduled)");
         lastCameraStopAtMs = System.currentTimeMillis();
         stopRequested.set(false);
         demoteForegroundIdle();
