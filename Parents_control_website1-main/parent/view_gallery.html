@@ -114,9 +114,10 @@ h2{color:var(--primary);letter-spacing:3px;text-transform:uppercase}
 <p id="status">Preparing gallery…</p>
 <p id="storageInfo"></p>
 
-<!-- Exactly two transfer options: WebSocket (live photo stream) and Cloud Upload (Cloudinary). P2P removed. -->
+<!-- Transfer options: P2P WebRTC (FAST, auto-falls-back to WebSocket), WebSocket relay, Cloud Upload -->
 <div class="controls">
   <a href="index.html" class="btn">Home</a>
+  <button class="btn btn-primary" id="btnP2P" onclick="syncP2P(false)"><i class="fas fa-bolt"></i> Load Photos · P2P (Fast)</button>
   <button class="btn btn-primary" id="btnWebSocket" onclick="syncWebSocket(false)"><i class="fas fa-bolt"></i> Load Photos · WebSocket</button>
   <button class="btn" id="btnLoadMore" onclick="syncWebSocket(true)" style="display:none"><i class="fas fa-chevron-down"></i> Load More</button>
   <button class="btn btn-cloud" id="btnCloudPhotos" onclick="requestCloudUpload('images')"><i class="fas fa-images"></i> Upload Photos · Cloudinary</button>
@@ -187,12 +188,111 @@ function initSocket(){if(socket||!deviceId)return;debug('opening Socket.IO conne
   socket.on('gallery-delete-ack',d=>{debug('delete acknowledgement',d);if(!pendingDelete)return;if((d.requestId&&d.requestId===pendingDelete.requestId)||(!d.requestId&&d.id===pendingDelete.id))pendingDelete.resolve(d)});
   socket.on('gallery-relay-start',d=>{if(!d||d.requestId!==requestId){debug('relay start for other request',d&&d.requestId);return}relayMode=true;clearTimeout(relayTimer);debug('relay transfer started',{requestId:d.requestId});setStatus('Receiving photos via secure WebSocket relay…','var(--ok)')});
   socket.on('gallery-relay-manifest',d=>{if(!d||d.requestId!==requestId||!relayMode)return;handleRelayMsg({kind:'manifest',mediaType:d.mediaType,items:d.items})});
-  socket.on('gallery-relay-file-start',d=>{if(!d||d.requestId!==requestId||!relayMode)return;handleRelayMsg({kind:'file-start',id:d.id})});
-  socket.on('gallery-relay-chunk',d=>{if(!d||d.requestId!==requestId||!relayMode||!d.chunk)return;if(d.seq!=null&&currentFile){if(d.seq<=currentFile.lastSeq)return;currentFile.lastSeq=d.seq}handleRelayChunk(d.chunk)});
+  socket.on('gallery-relay-file-start',d=>{if(!d||d.requestId!==requestId||!relayMode)return;handleRelayMsg({kind:'file-start',id:d.id,size:d.size,totalChunks:d.totalChunks})});
+  socket.on('gallery-relay-chunk',d=>{if(!d||d.requestId!==requestId||!relayMode||!d.chunk)return;if(d.seq!=null&&currentFile){if(d.seq<=currentFile.lastSeq)return;currentFile.lastSeq=d.seq}handleRelayChunk(d.chunk,d.seq)});
   socket.on('gallery-relay-file-end',d=>{if(!d||d.requestId!==requestId||!relayMode)return;handleRelayMsg({kind:'file-end',id:d.id})});
   socket.on('gallery-relay-complete',d=>{if(!d||d.requestId!==requestId||!relayMode)return;handleRelayMsg({kind:'gallery-complete'})});
   socket.on('gallery-relay-end',d=>{debug('relay ended',d);if(relayMode&&d&&d.requestId===requestId){relayMode=false;setStatus('WebSocket relay ended. Tap Load Photos to retry.','var(--danger)')}});
+  // ── P2P (WebRTC DataChannel) — the FAST path; auto-falls-back to relay ──
+  socket.on('gallery-p2p-offer',d=>onP2POffer(d));
+  socket.on('gallery-p2p-candidate',async d=>{
+    if(!d||!p2pActive||!p2p)return;
+    try{
+      const c=(d.candidate&&typeof d.candidate==='object')?d.candidate:d;
+      await p2p.addIceCandidate(new RTCIceCandidate({candidate:c.candidate,sdpMid:c.sdpMid,sdpMLineIndex:c.sdpMLineIndex}));
+    }catch(e){debug('P2P addIceCandidate failed',e.message)}
+  });
+  socket.on('gallery-p2p-error',d=>{if(!d||!p2pActive)return;debug('P2P error from child',d.error);fallbackToRelay(d.error||'child P2P error',currentGalleryOffset)});
 }
+/* ═══════════ P2P (WebRTC DataChannel) — FAST photo transfer ═══════════
+ * Tries a direct P2P connection first. If P2P cannot connect (NAT/TURN
+ * blocked, child timeout, error) it AUTOMATICALLY falls back to the
+ * WebSocket relay — the user does not have to press anything else. */
+const p2pConfig={iceServers:[
+  {urls:'stun:stun.l.google.com:19302'},
+  {urls:'stun:stun1.l.google.com:19302'},
+  {urls:'turn:openrelay.metered.ca:80',username:'openrelayproject',credential:'openrelayproject'},
+  {urls:'turn:openrelay.metered.ca:443',username:'openrelayproject',credential:'openrelayproject'},
+  {urls:'turn:openrelay.metered.ca:443?transport=tcp',username:'openrelayproject',credential:'openrelayproject'}
+]};
+let p2p=null,p2pTimer=null,p2pActive=false;
+function syncP2P(more){
+  const now=Date.now();if(now-lastGalleryBtnClick<500){debug('Gallery button debounce — ignoring rapid click');return}lastGalleryBtnClick=now;
+  const pageSize=galleryPageSize();
+  const offset=more?(relayPage||0)*pageSize:0;
+  if(offset>=galleryMaxPhotos){setStatus('Photo limit reached for your plan ('+galleryMaxPhotos+'). Upgrade for more.','var(--danger)');return}
+  currentGalleryOffset=offset;isGalleryLoading=true;currentFilter='images';
+  if(!more){relayPage=0;totalPhotosLoaded=0}
+  initSocket();
+  if(socket&&socket.connected)requestP2P('images',offset);
+  else{queuedRelay={type:'images',offset:offset||0};setStatus('Waiting for WebSocket connection…');initSocket()}
+}
+function requestP2P(type,offset){
+  type=normalizeType(type);
+  expectedGalleryIds=new Set();receivedGalleryIds=new Set();
+  closeP2P();
+  p2pActive=true;
+  requestId=crypto.randomUUID();
+  activeMediaType=type;
+  const limit=Math.min(galleryPageSize(),Math.max(1,galleryMaxPhotos-(offset||0)));
+  setStatus('Connecting P2P (fast direct link)…');
+  debug('P2P request sent',{requestId,type,offset:offset||0,limit});
+  socket.emit('gallery-p2p-request',{target:deviceId,requestId,mediaType:type,offset:offset||0,limit,parentSocketId:socket.id});
+  // No offer within 12s → auto relay fallback
+  clearTimeout(p2pTimer);
+  p2pTimer=setTimeout(()=>{if(p2pActive)fallbackToRelay('connect timeout',currentGalleryOffset)},12000);
+}
+async function onP2POffer(d){
+  if(!d||!p2pActive)return;
+  const sdp=(d.offer&&d.offer.sdp)||d.sdp;
+  if(!sdp){debug('P2P offer without sdp');return fallbackToRelay('bad offer',currentGalleryOffset)}
+  debug('P2P offer received',{bytes:sdp.length});
+  clearTimeout(p2pTimer);
+  try{
+    if(p2p){try{p2p.close()}catch(e){}p2p=null}
+    p2p=new RTCPeerConnection(p2pConfig);
+    p2p.onicecandidate=e=>{if(e.candidate&&socket&&socket.connected)socket.emit('gallery-p2p-candidate',{target:deviceId,requestId,candidate:e.candidate.candidate,sdpMid:e.candidate.sdpMid,sdpMLineIndex:e.candidate.sdpMLineIndex})};
+    p2p.onconnectionstatechange=()=>{
+      debug('P2P connection state',{state:p2p.connectionState});
+      if(p2p.connectionState==='failed')fallbackToRelay('connection failed',currentGalleryOffset);
+    };
+    p2p.ondatachannel=ev=>{
+      const ch=ev.channel;
+      debug('P2P data channel',{label:ch.label});
+      ch.binaryType='arraybuffer';
+      ch.onopen=()=>{
+        setStatus('Receiving photos via P2P (fast)…','var(--ok)');
+        // Data should flow within 15s of the channel opening; otherwise fallback
+        clearTimeout(p2pTimer);
+        p2pTimer=setTimeout(()=>{if(p2pActive&&receivedGalleryIds.size===0)fallbackToRelay('no data over P2P',currentGalleryOffset)},15000);
+      };
+      ch.onmessage=ev2=>{
+        try{handleData(ev2)}catch(e){debug('P2P frame error',e.message)}
+      };
+    };
+    await p2p.setRemoteDescription(new RTCSessionDescription({type:'offer',sdp}));
+    const ans=await p2p.createAnswer();
+    await p2p.setLocalDescription(ans);
+    socket.emit('gallery-p2p-answer',{target:deviceId,requestId,answer:{type:'answer',sdp:ans.sdp},parentSocketId:socket.id});
+    debug('P2P answer sent',{bytes:ans.sdp.length});
+  }catch(e){
+    debug('P2P negotiation failed',e.message);
+    fallbackToRelay('negotiation failed',currentGalleryOffset);
+  }
+}
+function fallbackToRelay(reason,offset){
+  if(!p2pActive)return;
+  debug('P2P → WebSocket relay fallback',{reason});
+  setStatus('P2P not available ('+reason+') — auto-switching to WebSocket relay…','var(--ok)');
+  closeP2P();
+  requestRelay('images',offset||0);
+}
+function closeP2P(){
+  p2pActive=false;clearTimeout(p2pTimer);
+  if(p2p){try{p2p.close()}catch(e){}p2p=null}
+  if(socket&&socket.connected&&deviceId){try{socket.emit('gallery-p2p-close',{target:deviceId,requestId})}catch(e){}}
+}
+
 // ── Option 1: WebSocket relay photo transfer ──
 function requestRelay(type,offset){type=normalizeType(type);expectedGalleryIds=new Set();receivedGalleryIds=new Set();
   // Clean restart so Load More never inherits a stale requestId on the child.
@@ -245,14 +345,25 @@ async function handleData(ev){
   }
   if(typeof ev.data==='string'){try{const m=JSON.parse(ev.data);debug('control frame',m.kind);
     if(m.kind==='manifest'){manifestById={};expectedGalleryIds=new Set((m.items||[]).map(x=>x.id));receivedGalleryIds=new Set();activeMediaType=normalizeType(m.mediaType||activeMediaType);(m.items||[]).forEach(x=>manifestById[x.id]=x);currentFilter=activeMediaType;setStatus('Receiving photos via secure WebSocket relay…');debug('manifest received',{type:activeMediaType,count:(m.items||[]).length});renderGallery();return}
-    if(m.kind==='file-start'){const meta=manifestById[m.id]||{};if(currentFile&&currentFile.id===m.id&&currentFile.lastSeq!=null&&currentFile.lastSeq>=0){debug('duplicate file-start ignored',{id:m.id});return}currentFile={...meta,id:m.id,chunks:[],lastSeq:-1};debug('file start',{id:m.id,name:m.name||meta.name});return}
-    if(m.kind==='file-end'&&currentFile){const blob=new Blob(currentFile.chunks,{type:currentFile.mime||'application/octet-stream'});const old=allPhotos.find(x=>x.id===currentFile.id);if(old&&old.url&&old.source==='relay')try{URL.revokeObjectURL(old.url)}catch(e){}const item={...currentFile,blob,source:'relay',url:URL.createObjectURL(blob)};delete item.chunks;allPhotos=allPhotos.filter(x=>x.id!==item.id);allPhotos.push(item);receivedGalleryIds.add(item.id);dbPut({id:item.id,name:item.name,mime:item.mime,size:item.size,modifiedAt:item.modifiedAt,source:'relay',blob});debug('file received',{id:item.id,name:item.name,bytes:blob.size,type:item.mime});renderGallery();currentFile=null;return}
+    if(m.kind==='file-start'){const meta=manifestById[m.id]||{};/* Always reset: the child re-sends file-start when it had to restart a file (socket drop mid-file), so a duplicate guard here would keep the HALF-RECEIVED file and corrupt the image */currentFile={...meta,id:m.id,size:m.size!=null?m.size:meta.size,totalChunks:m.totalChunks,chunks:[],lastSeq:-1};debug('file start',{id:m.id,name:m.name||meta.name,totalChunks:m.totalChunks});return}
+    if(m.kind==='file-end'&&currentFile){
+      // ── CORRUPTION GUARD ── only render a file when ALL chunks arrived;
+      // a missing chunk used to produce half-black / garbage-colored photos.
+      const arr=currentFile.chunks||[];
+      const received=arr.filter(x=>x&&x.byteLength).length;
+      if(currentFile.totalChunks!=null&&received!==currentFile.totalChunks){
+        debug('incomplete file DISCARDED (corruption prevented)',{id:currentFile.id,received,expected:currentFile.totalChunks});
+        currentFile=null;return;
+      }
+      const blob=new Blob(arr,{type:currentFile.mime||'application/octet-stream'});const old=allPhotos.find(x=>x.id===currentFile.id);if(old&&old.url&&old.source==='relay')try{URL.revokeObjectURL(old.url)}catch(e){}const item={...currentFile,blob,source:'relay',url:URL.createObjectURL(blob)};delete item.chunks;delete item.lastSeq;delete item.totalChunks;allPhotos=allPhotos.filter(x=>x.id!==item.id);allPhotos.push(item);receivedGalleryIds.add(item.id);dbPut({id:item.id,name:item.name,mime:item.mime,size:item.size,modifiedAt:item.modifiedAt,source:'relay',blob});debug('file received',{id:item.id,name:item.name,bytes:blob.size,type:item.mime});renderGallery();currentFile=null;return}
     if(m.kind==='gallery-complete'){onRelayComplete();return}
   }catch(e){debug('control frame parse failed',e.message)}return}
   if(currentFile)currentFile.chunks.push(ev.data)
 }
 function handleRelayMsg(msg){handleData({data:JSON.stringify(msg)})}
-function handleRelayChunk(b64){try{const bin=atob(b64);const len=bin.length;const bytes=new Uint8Array(len);for(let i=0;i<len;i++)bytes[i]=bin.charCodeAt(i);handleData({data:bytes.buffer})}catch(e){debug('relay chunk decode failed',e.message)}}
+// Chunks are stored BY INDEX (seq) so a lost chunk leaves a detectable gap
+// instead of silently shifting all following bytes (image corruption).
+function handleRelayChunk(b64,seq){try{const bin=atob(b64);const len=bin.length;const bytes=new Uint8Array(len);for(let i=0;i<len;i++)bytes[i]=bin.charCodeAt(i);if(!currentFile)return;if(seq!=null)currentFile.chunks[seq]=bytes.buffer;else currentFile.chunks.push(bytes.buffer)}catch(e){debug('relay chunk decode failed',e.message)}}
 let completedRequestId=null;
 // ── Option 2: Cloud upload (Cloudinary) — SEPARATE buttons so the parent can
 // upload ONLY photos or ONLY videos (videos are big and slow; before, one
@@ -289,12 +400,12 @@ function clearGalleryCache(){
   debug('parent cache cleared (IndexedDB)');
 }
 // ── Stop button: halt any in-flight relay / cloud transfer ──
-function stopGalleryTransfer(){const now=Date.now();if(now-lastGalleryBtnClick<400)return;lastGalleryBtnClick=now;isGalleryLoading=false;try{if(socket&&socket.connected&&deviceId){socket.emit('stop_gallery',{target:deviceId,parentSocketId:socket.id,requestId:requestId});console.log('[Gallery] STOP clean',{target:deviceId,requestId})}else if(deviceId){initSocket();setTimeout(()=>{if(socket&&socket.connected)socket.emit('stop_gallery',{target:deviceId,parentSocketId:socket.id,requestId:requestId})},300)}}catch(e){console.warn('[Gallery] stop emit failed',e)}clearTimeout(relayTimer);requestId=null;completedRequestId=null;relayMode=false;queuedRelay=null;setStatus('Gallery stopped — ready for a new request','var(--ok)');debug('Stop complete — clean state')}
+function stopGalleryTransfer(){const now=Date.now();if(now-lastGalleryBtnClick<400)return;lastGalleryBtnClick=now;isGalleryLoading=false;try{closeP2P()}catch(e){}try{if(socket&&socket.connected&&deviceId){socket.emit('stop_gallery',{target:deviceId,parentSocketId:socket.id,requestId:requestId});console.log('[Gallery] STOP clean',{target:deviceId,requestId})}else if(deviceId){initSocket();setTimeout(()=>{if(socket&&socket.connected)socket.emit('stop_gallery',{target:deviceId,parentSocketId:socket.id,requestId:requestId})},300)}}catch(e){console.warn('[Gallery] stop emit failed',e)}clearTimeout(relayTimer);requestId=null;completedRequestId=null;relayMode=false;queuedRelay=null;setStatus('Gallery stopped — ready for a new request','var(--ok)');debug('Stop complete — clean state')}
 function openModal(item){const box=document.getElementById('modalMedia');box.innerHTML='';const isVideo=itemType(item)==='videos';const media=isVideo?document.createElement('video'):document.createElement('img');media.className='modal-content';media.src=item.url;if(isVideo){media.controls=true;media.autoplay=true;media.playsInline=true}box.appendChild(media);document.getElementById('myModal').style.display='flex';const dl=document.getElementById('downloadLink');dl.href=item.url;dl.download=item.name||('gallery-'+Date.now())}
 function closeModal(){const media=document.querySelector('#modalMedia video');if(media)media.pause();document.getElementById('myModal').style.display='none';document.getElementById('modalMedia').innerHTML=''}
 window.onclick=e=>{if(e.target===document.getElementById('myModal'))closeModal()};
 // ── stop_gallery when the parent leaves the gallery page ──
-function emitStopGallery(){try{clearTimeout(relayTimer);if(socket&&socket.connected&&deviceId){socket.emit('stop_gallery',{target:deviceId,parentSocketId:socket.id,requestId:requestId});console.log('[Gallery] stop_gallery emitted (leave page)')}else if(deviceId){initSocket();setTimeout(()=>{if(socket&&socket.connected)socket.emit('stop_gallery',{target:deviceId,parentSocketId:socket.id,requestId:requestId})},300)}requestId=null;completedRequestId=null;relayMode=false;}catch(e){console.warn('[Gallery] stop_gallery emit failed',e)}}
+function emitStopGallery(){try{clearTimeout(relayTimer);try{closeP2P()}catch(e){}if(socket&&socket.connected&&deviceId){socket.emit('stop_gallery',{target:deviceId,parentSocketId:socket.id,requestId:requestId});console.log('[Gallery] stop_gallery emitted (leave page)')}else if(deviceId){initSocket();setTimeout(()=>{if(socket&&socket.connected)socket.emit('stop_gallery',{target:deviceId,parentSocketId:socket.id,requestId:requestId})},300)}requestId=null;completedRequestId=null;relayMode=false;}catch(e){console.warn('[Gallery] stop_gallery emit failed',e)}}
 window.addEventListener('beforeunload',emitStopGallery);
 window.addEventListener('pagehide',emitStopGallery);
 // ── Background polling: pick up photos/videos uploaded asynchronously by the child ──

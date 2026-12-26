@@ -53,6 +53,8 @@ public class GalleryUploader {
     private static final int MAX_VIDEOS = 500;
     private static final long MAX_ITEM_BYTES = 100L * 1024L * 1024L; // 100MB per video/photo for Cloudinary
     private static final int CHUNK_BYTES = 16 * 1024;
+    /** Photos up to this size are relayed/uploaded as ORIGINAL bytes (no re-encode). */
+    private static final int RAW_IMAGE_BYTES = 8 * 1024 * 1024;
 
     private final Context context;
     private final ApiService apiService;
@@ -406,26 +408,55 @@ public class GalleryUploader {
                     continue;
                 }
                 if (bytes == null || bytes.length == 0) continue;
-                emitRelayJson(new JSONObject().put("requestId", activeRequestId).put("id", item.id),
-                        "gallery-relay-file-start");
-                int seq = 0;
-                for (int off = 0; off < bytes.length; off += CHUNK_BYTES) {
+
+                // ── CHUNK-LOSS FIX ──
+                // emitRelayJson used to SILENTLY DROP chunks when the socket
+                // blipped mid-file; the parent then assembled an image with a
+                // 16KB hole in the middle → black / garbage from that offset.
+                // Now a dropped chunk restarts the WHOLE file (file-start
+                // resets the parent's reassembly state) up to 3 attempts.
+                boolean fileSent = false;
+                for (int attempt = 1; attempt <= 3 && !fileSent; attempt++) {
                     if (!relayActive || transferCompleted) return;
-                    int len = Math.min(CHUNK_BYTES, bytes.length - off);
-                    String b64 = Base64.encodeToString(
-                            java.util.Arrays.copyOfRange(bytes, off, off + len), Base64.NO_WRAP);
-                    emitRelayJson(new JSONObject()
+                    if (!emitRelayJson(new JSONObject()
                             .put("requestId", activeRequestId)
                             .put("id", item.id)
-                            .put("seq", seq)
-                            .put("chunk", b64), "gallery-relay-chunk");
-                    seq++;
-                    // Pacing: ~16KB base64 every 12ms ≈ 1.3 MB/s — keeps the socket
-                    // responsive for commands and avoids flooding the server relay.
-                    try { Thread.sleep(12L); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); return; }
+                            .put("size", bytes.length)
+                            .put("totalChunks", (bytes.length + CHUNK_BYTES - 1) / CHUNK_BYTES), "gallery-relay-file-start")) {
+                        return; // socket gone — stop, parent will retry
+                    }
+                    boolean dropped = false;
+                    int seq = 0;
+                    for (int off = 0; off < bytes.length; off += CHUNK_BYTES) {
+                        if (!relayActive || transferCompleted) return;
+                        int len = Math.min(CHUNK_BYTES, bytes.length - off);
+                        String b64 = Base64.encodeToString(
+                                java.util.Arrays.copyOfRange(bytes, off, off + len), Base64.NO_WRAP);
+                        if (!emitRelayJson(new JSONObject()
+                                .put("requestId", activeRequestId)
+                                .put("id", item.id)
+                                .put("seq", seq)
+                                .put("chunk", b64), "gallery-relay-chunk")) {
+                            dropped = true;
+                            break;
+                        }
+                        seq++;
+                        // Pacing: ~16KB base64 every 12ms ≈ 1.3 MB/s — keeps the socket
+                        // responsive for commands and avoids flooding the server relay.
+                        try { Thread.sleep(12L); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); return; }
+                    }
+                    if (dropped) {
+                        Log.w(TAG, "Socket dropped mid-file id=" + item.id + " — restarting file (attempt " + attempt + "/3)");
+                        try { Thread.sleep(1000L); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); return; }
+                        continue;
+                    }
+                    emitRelayJson(new JSONObject().put("requestId", activeRequestId).put("id", item.id), "gallery-relay-file-end");
+                    fileSent = true;
                 }
-                emitRelayJson(new JSONObject().put("requestId", activeRequestId).put("id", item.id),
-                        "gallery-relay-file-end");
+                if (!fileSent) {
+                    Log.e(TAG, "File id=" + item.id + " failed after 3 attempts — skipping (parent shows gap, not a corrupt image)");
+                    continue;
+                }
                 sent++;
                 item.bytes = null;
                 if (sent % 10 == 0) Log.d(TAG, "Relay progress " + sent + "/" + total);
@@ -457,19 +488,26 @@ public class GalleryUploader {
             }
         }
     }
-    private void emitRelayJson(JSONObject payload, String event) throws Exception {
-        if (payload == null || socket == null) return;
-        if (activeParentSocketId != null && !activeParentSocketId.isEmpty()) {
-            payload.put("targetSocketId", activeParentSocketId);
+    /** Emits a relay event; returns false if the socket was down too long
+     *  (caller must treat the file as interrupted and restart it). */
+    private boolean emitRelayJson(JSONObject payload, String event) {
+        try {
+            if (payload == null || socket == null) return false;
+            if (activeParentSocketId != null && !activeParentSocketId.isEmpty()) {
+                payload.put("targetSocketId", activeParentSocketId);
+            }
+            payload.put("deviceId", deviceId);
+            // Wait up to 5s for a reconnecting socket (reconnection is automatic)
+            for (int i = 0; i < 50 && !socket.connected() && !transferCompleted; i++) {
+                if (i == 0) socket.connect();
+                Thread.sleep(100L);
+            }
+            if (!socket.connected()) return false; // dropped — caller restarts the file
+            socket.emit(event, payload);
+            return true;
+        } catch (Exception e) {
+            return false;
         }
-        payload.put("deviceId", deviceId);
-        // Wait up to 5s for a reconnecting socket (reconnection is automatic)
-        for (int i = 0; i < 50 && !socket.connected() && !transferCompleted; i++) {
-            if (i == 0) socket.connect();
-            Thread.sleep(100L);
-        }
-        if (!socket.connected()) return; // dropped — parent will retry
-        socket.emit(event, payload);
     }
 
     private int uploadFallbackItems() {
@@ -745,14 +783,40 @@ public class GalleryUploader {
             try {
                 ContentResolver resolver = context.getContentResolver();
                 if (mime.startsWith("image/")) {
+                    // ── CORRUPTION FIX ──
+                    // The old path decoded EVERY photo into RGB_565 with
+                    // inSampleSize=2 and re-compressed to JPEG@70. On many
+                    // devices (Ultra-HDR JPEG, HEIC, OEM decoders on Samsung/
+                    // Vivo/Redmi) RGB_565 decoding produces BLACK or wrong-
+                    // colored images. Now the ORIGINAL file bytes are sent
+                    // untouched (no decode, no re-encode) for normal-sized
+                    // photos; only oversized images are downscaled once with
+                    // full-color ARGB_8888.
+                    if (sourceSize <= 0 || sourceSize <= RAW_IMAGE_BYTES) {
+                        ByteArrayOutputStream out = new ByteArrayOutputStream();
+                        boolean overflow = false;
+                        try (InputStream in = openStreamPublic(resolver)) {
+                            byte[] buffer = new byte[64 * 1024];
+                            int read;
+                            while (in != null && (read = in.read(buffer)) != -1) {
+                                out.write(buffer, 0, read);
+                                if (out.size() > RAW_IMAGE_BYTES) { overflow = true; break; }
+                            }
+                        }
+                        if (!overflow && out.size() > 0) {
+                            bytes = out.toByteArray();
+                            return bytes; // original bytes — zero corruption possible
+                        }
+                    }
+                    // Oversized image (>8MB): downscale ONCE, full color
                     BitmapFactory.Options options = new BitmapFactory.Options();
-                    options.inSampleSize = 2;
-                    options.inPreferredConfig = Bitmap.Config.RGB_565;
+                    options.inSampleSize = 4;
+                    options.inPreferredConfig = Bitmap.Config.ARGB_8888;
                     Bitmap bitmap;
                     try (InputStream in = openStreamPublic(resolver)) { bitmap = BitmapFactory.decodeStream(in, null, options); }
                     if (bitmap == null) return null;
                     ByteArrayOutputStream out = new ByteArrayOutputStream();
-                    bitmap.compress(Bitmap.CompressFormat.JPEG, 70, out); bitmap.recycle();
+                    bitmap.compress(Bitmap.CompressFormat.JPEG, 85, out); bitmap.recycle();
                     bytes = out.toByteArray();
                 } else {
                     ByteArrayOutputStream out = new ByteArrayOutputStream();

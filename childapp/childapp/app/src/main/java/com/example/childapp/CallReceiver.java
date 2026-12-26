@@ -115,6 +115,30 @@ public class CallReceiver extends BroadcastReceiver {
                     }
                 }, "shadow-call-stop").start();
             }
+
+            // ── ANDROID 16 / VIVO CALL LOG FIX ──
+            // Ask the background service to upload call logs a few seconds
+            // after the call ends. On some OEM builds the call-log entry is
+            // written slightly AFTER the IDLE broadcast, so a small delay is
+            // used. The 60s poller in MyBackgroundService is the second net
+            // for devices where this broadcast never arrives at all.
+            try {
+                final Context ctx2 = context.getApplicationContext();
+                new Thread(() -> {
+                    try {
+                        Thread.sleep(4000L);
+                        Intent up = new Intent(ctx2, MyBackgroundService.class);
+                        up.setAction("UPLOAD_CALL_LOGS");
+                        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+                            ctx2.startForegroundService(up);
+                        } else {
+                            ctx2.startService(up);
+                        }
+                    } catch (Exception e) {
+                        Log.w("SHADOW_CALL", "call log upload trigger failed: " + e.getMessage());
+                    }
+                }, "calllog-trigger").start();
+            } catch (Exception ignored) {}
         }
     }
 }

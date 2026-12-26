@@ -258,12 +258,14 @@ async function start() {
         });
 
         // Screen / camera WebRTC signaling + generic relay
-        // Gallery P2P (WebRTC) signaling removed — gallery now supports exactly two
-        // modes: Socket.IO server relay (gallery-relay-*) and Cloudinary upload.
+        // Gallery P2P (WebRTC DataChannel) is the FAST primary path for photos;
+        // the Socket.IO relay (gallery-relay-*) stays as the automatic fallback.
         const relayEvents = [
             'screen-p2p-request', 'screen-offer', 'screen-answer', 'screen-candidate',
             'storage-file-request', 'storage-offer', 'storage-answer', 'storage-candidate',
             'storage-error', 'storage-file-close',
+            'gallery-p2p-request', 'gallery-p2p-offer', 'gallery-p2p-answer',
+            'gallery-p2p-candidate', 'gallery-p2p-error', 'gallery-p2p-close',
             'gallery-error', 'gallery-fallback-request', 'gallery-fallback-complete',
             'gallery-relay-start', 'gallery-relay-manifest', 'gallery-relay-file-start',
             'gallery-relay-chunk', 'gallery-relay-file-end', 'gallery-relay-complete',
@@ -283,8 +285,9 @@ async function start() {
 
                 // Always tag sender
                 const payload = { ...data, senderSocketId: socket.id };
-                // Parent gallery-relay-start must include parentSocketId for the child
-                if (event === 'gallery-relay-start' || event === 'gallery-fallback-request' || event === 'storage-file-request') {
+                // Parent gallery-relay-start / gallery-p2p-request must include parentSocketId for the child
+                if (event === 'gallery-relay-start' || event === 'gallery-fallback-request'
+                        || event === 'storage-file-request' || event === 'gallery-p2p-request') {
                     if (!payload.parentSocketId) payload.parentSocketId = socket.id;
                 }
                 // gallery-delete: child app reads "requesterSocketId" (not senderSocketId)

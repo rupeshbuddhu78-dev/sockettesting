@@ -416,6 +416,11 @@ public class StorageFileP2P {
         return buildLocalIceServers();
     }
 
+    /** Shared STUN/TURN config for the other P2P managers (gallery). */
+    public static List<PeerConnection.IceServer> buildPublicIceServers() {
+        return buildIceServers();
+    }
+
     private static List<PeerConnection.IceServer> fetchIceServersFromServer() {
         java.net.HttpURLConnection conn = null;
         try {
