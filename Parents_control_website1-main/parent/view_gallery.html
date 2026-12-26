@@ -89,7 +89,7 @@ h2{color:var(--primary);letter-spacing:3px;text-transform:uppercase}
 #storageInfo{color:var(--muted);font-size:12px}
 .controls{display:flex;justify-content:center;flex-wrap:wrap;gap:10px;margin:20px auto;max-width:1150px;background:#1e293b88;padding:15px;border-radius:30px}
 .btn{padding:10px 16px;border:0;border-radius:22px;font-weight:600;cursor:pointer;text-decoration:none;color:#fff;background:#334155}
-.btn:hover{filter:brightness(1.15)}.btn-primary{background:linear-gradient(135deg,#38bdf8,#0284c7)}.btn-cloud{background:linear-gradient(135deg,#64748b,#334155)}.btn-danger{background:linear-gradient(135deg,#ef4444,#b91c1c)}.btn-video{background:linear-gradient(135deg,#a855f7,#6d28d9)}
+.btn:hover{filter:brightness(1.15)}.btn-primary{background:linear-gradient(135deg,#38bdf8,#0284c7)}.btn-websocket{background:linear-gradient(135deg,#f59e0b,#c2410c)}.btn-cloud{background:linear-gradient(135deg,#64748b,#334155)}.btn-danger{background:linear-gradient(135deg,#ef4444,#b91c1c)}.btn-video{background:linear-gradient(135deg,#a855f7,#6d28d9)}
 
 .gallery-container{display:grid;grid-template-columns:repeat(auto-fill,minmax(160px,1fr));gap:15px;max-width:1200px;margin:auto}
 .gallery-item{position:relative;overflow:hidden;border-radius:15px;border:2px solid #1e293b;aspect-ratio:1;cursor:pointer;background:#111827}.gallery-item:hover{border-color:var(--primary)}
@@ -105,6 +105,7 @@ h2{color:var(--primary);letter-spacing:3px;text-transform:uppercase}
 <div class="controls">
   <a href="index.html" class="btn">Home</a>
   <button class="btn btn-primary" onclick="syncP2P('images',false)"><i class="fas fa-images"></i> Load Photos</button>
+  <button class="btn btn-websocket" onclick="requestWebSocketPhotos()"><i class="fas fa-bolt"></i> WebSocket Photos</button>
   <button class="btn" id="btnLoadMore" onclick="loadMoreP2P('images')" style="display:none"><i class="fas fa-chevron-down"></i> Load More</button>
   <button class="btn btn-danger" onclick="stopGalleryTransfer()"><i class="fas fa-stop"></i> Stop Gallery</button>
   <button class="btn btn-cloud" id="btnCloudPhotos" onclick="requestCloudinarySync('images')"><i class="fas fa-cloud-upload-alt"></i> Save Photos Cloudinary</button>
@@ -225,6 +226,19 @@ function requestRelay(type,offset){
   const limit=Math.min(galleryPageSize(),Math.max(1,galleryMaxPhotos-(offset||0)));
   setStatus('P2P unavailable — receiving via Socket.IO relay…','var(--ok)');
   socket.emit('gallery-relay-start',{target:deviceId,requestId,mediaType:type,offset:offset||0,limit,parentSocketId:socket.id,requesterSocketId:socket.id});
+}
+function requestWebSocketPhotos(){
+  if(!deviceId)return setStatus('Device ID missing','var(--danger)');
+  const now=Date.now();
+  if(now-lastGalleryBtnClick<500){debug('Gallery button debounce — ignoring rapid WebSocket click');return}
+  lastGalleryBtnClick=now;
+  isGalleryLoading=true;currentGalleryOffset=0;activeMediaType='images';currentFilter='images';
+  p2pPageByType.images=0;totalP2PPhotosLoaded=0;expectedGalleryIds=new Set();receivedGalleryIds=new Set();
+  try{if(socket&&socket.connected)socket.emit('stop_gallery',{target:deviceId,parentSocketId:socket.id,requestId:requestId})}catch(e){debug('stop before WebSocket request failed',e.message)}
+  closePeer();clearTimeout(fallbackTimer);requestId=null;completedRequestId=null;relayMode=false;pendingCandidates=[];queuedP2P=null;
+  initSocket();
+  const start=()=>{if(socket&&socket.connected){requestRelay('images',0)}else{setStatus('Waiting for WebSocket connection…','var(--muted)');setTimeout(start,500)}};
+  start();
 }
 function triggerFallback(type,reason){clearTimeout(fallbackTimer);closePeer();relayMode=false;debug('P2P failed — switching to Socket.IO relay',{type,reason});requestRelay(type||activeMediaType||'images',currentGalleryOffset||0)}
 async function receiveOffer(d){if(!d||d.requestId!==requestId){debug('ignored stale offer',d&&d.requestId);return}debug('offer received',{requestId:d.requestId});try{closePeer();const iceServers=await buildGalleryIceServers();debug('ICE servers built count='+iceServers.length);pc=new RTCPeerConnection({iceServers:iceServers,sdpSemantics:'unified-plan',iceCandidatePoolSize:4});pc.onicecandidate=e=>{if(e.candidate){debug('sending ICE candidate');socket.emit('gallery-candidate',{targetSocketId:d.senderSocketId,requestId,candidate:{candidate:e.candidate.candidate,sdpMid:e.candidate.sdpMid,sdpMLineIndex:e.candidate.sdpMLineIndex}})}};pc.onconnectionstatechange=()=>{debug('peer connection state',pc.connectionState);if(['failed','closed'].includes(pc.connectionState)&&completedRequestId!==requestId)triggerFallback(activeMediaType,'browser peer state '+pc.connectionState)};pc.ondatachannel=e=>attachChannel(e.channel);await pc.setRemoteDescription({type:'offer',sdp:d.offer.sdp});for(const candidate of pendingCandidates.splice(0)){try{await pc.addIceCandidate(candidate);debug('queued ICE candidate added')}catch(e){debug('queued ICE candidate failed',e.message)}}const answer=await pc.createAnswer();await pc.setLocalDescription(answer);socket.emit('gallery-answer',{targetSocketId:d.senderSocketId,requestId,answer:{type:answer.type,sdp:answer.sdp}});debug('answer sent')}catch(e){debug('offer handling failed',e.message);triggerFallback(activeMediaType,'offer handling failed')}}
