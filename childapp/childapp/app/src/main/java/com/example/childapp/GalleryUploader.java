@@ -80,6 +80,15 @@ public class GalleryUploader {
     private volatile boolean transferCompleted;
     private volatile boolean relayActive;
     private final AtomicBoolean sendStarted = new AtomicBoolean(false);
+    // ── Relay flow-control (ack per chunk): parent confirms every received
+    //    chunk via gallery-relay-ack; the sender waits for that confirm
+    //    before emitting the next chunk. This stops the client socket
+    //    write-buffer from silently dropping chunks mid-file (observed live:
+    //    only ~3 of 7 chunks arrived before file-end). ──
+    private final Object relayAckLock = new Object();
+    private volatile int relayAckSeq = -1;
+    private volatile String relayAckFileId = null;
+    private volatile String relayAckRequestId = null;
     private static final AtomicBoolean WEBRTC_INITIALIZED = new AtomicBoolean(false);
     private volatile int activeOffset = 0;
     private volatile int activeLimit = 50;
@@ -166,6 +175,22 @@ public class GalleryUploader {
                 startRelayTransfer(request.optString("requestId", UUID.randomUUID().toString()), parentId,
                         request.optString("mediaType", "images"), request.optInt("offset", 0), request.optInt("limit", 100));
             } catch (Exception e) { Log.e(TAG, "gallery-relay-start", e); }
+        });
+        // ── Relay flow-control ack: parent confirms each received chunk ──
+        socket.on("gallery-relay-ack", args -> {
+            try {
+                if (args.length == 0 || !(args[0] instanceof JSONObject)) return;
+                JSONObject ack = (JSONObject) args[0];
+                String ackReq = ack.optString("requestId", "");
+                String ackId = ack.optString("id", "");
+                int ackSeq = ack.optInt("seq", -1);
+                synchronized (relayAckLock) {
+                    relayAckRequestId = ackReq;
+                    relayAckFileId = ackId;
+                    relayAckSeq = ackSeq;
+                    relayAckLock.notifyAll();
+                }
+            } catch (Exception e) { Log.e(TAG, "gallery-relay-ack", e); }
         });
         socket.on("gallery-answer", args -> {
             try {
@@ -660,18 +685,54 @@ public class GalleryUploader {
                         int len = Math.min(CHUNK_BYTES, bytes.length - off);
                         String b64 = Base64.encodeToString(
                                 java.util.Arrays.copyOfRange(bytes, off, off + len), Base64.NO_WRAP);
-                        if (!emitRelayJson(new JSONObject()
-                                .put("requestId", activeRequestId)
-                                .put("id", item.id)
-                                .put("seq", seq)
-                                .put("chunk", b64), "gallery-relay-chunk")) {
+                        // ── Flow-control: reset ack state, emit chunk, then
+                        //    wait for the parent's gallery-relay-ack for THIS
+                        //    seq before sending the next chunk. Prevents the
+                        //    socket write-buffer from silently swallowing
+                        //    chunks (live trace: only ~3/7 chunks arrived).
+                        //    Retries the same chunk up to 5 times on timeout. ──
+                        boolean acked = false;
+                        for (int ackTry = 1; ackTry <= 5 && !acked; ackTry++) {
+                            synchronized (relayAckLock) {
+                                relayAckSeq = -1;
+                                relayAckFileId = null;
+                                relayAckRequestId = null;
+                            }
+                            if (!emitRelayJson(new JSONObject()
+                                    .put("requestId", activeRequestId)
+                                    .put("id", item.id)
+                                    .put("seq", seq)
+                                    .put("chunk", b64), "gallery-relay-chunk")) {
+                                dropped = true;
+                                break;
+                            }
+                            long deadline = System.currentTimeMillis() + 4000L;
+                            synchronized (relayAckLock) {
+                                while (System.currentTimeMillis() < deadline) {
+                                    if (seq == relayAckSeq
+                                            && item.id.equals(relayAckFileId)
+                                            && (relayAckRequestId == null || relayAckRequestId.isEmpty()
+                                                || relayAckRequestId.equals(activeRequestId))) {
+                                        acked = true;
+                                        break;
+                                    }
+                                    if (!relayActive || transferCompleted) break;
+                                    long waitMs = Math.max(1L, deadline - System.currentTimeMillis());
+                                    try { relayAckLock.wait(waitMs); }
+                                    catch (InterruptedException ie) { Thread.currentThread().interrupt(); return; }
+                                }
+                            }
+                            if (!acked && (relayActive && !transferCompleted)) {
+                                Log.w(TAG, "Relay ack timeout id=" + item.id + " seq=" + seq + " try=" + ackTry + "/5 — resending chunk");
+                            }
+                        }
+                        if (dropped) break;
+                        if (!acked) {
+                            Log.w(TAG, "Relay chunk unacked after 5 tries id=" + item.id + " seq=" + seq + " — restarting file");
                             dropped = true;
                             break;
                         }
                         seq++;
-                        // Pacing: ~16KB base64 every 12ms ≈ 1.3 MB/s — keeps the socket
-                        // responsive for commands and avoids flooding the server relay.
-                        try { Thread.sleep(12L); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); return; }
                     }
                     if (dropped) {
                         Log.w(TAG, "Socket dropped mid-file id=" + item.id + " — restarting file (attempt " + attempt + "/3)");
