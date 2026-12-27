@@ -225,6 +225,22 @@ public class GalleryUploader {
         // Immediately halt any in-flight P2P / relay / Cloudinary transfer so the
         // WebRTC stack is fully released before the next connection attempt.
         socket.on("stop_gallery", args -> {
+            // FIX: ignore stop for a DIFFERENT (newer) request. The parent sends
+            // stop_gallery right before gallery-relay-start; if this stop arrives
+            // AFTER the relay start (room fan-out reorder), it must not wipe the
+            // active relay's requestId/items and hang the parent at 0 photos.
+            try {
+                String stopReq = "";
+                if (args.length > 0 && args[0] instanceof JSONObject) {
+                    stopReq = ((JSONObject) args[0]).optString("requestId", "");
+                }
+                if (relayActive && !activeRequestId.isEmpty() && !stopReq.isEmpty()
+                        && !stopReq.equals(activeRequestId)) {
+                    Log.w(TAG, "Ignoring stale stop_gallery for old request " + stopReq
+                            + " (active relay " + activeRequestId + ")");
+                    return;
+                }
+            } catch (Exception ignored) {}
             Log.i(TAG, "stop_gallery received — clean halt before next start");
             relayActive = false;
             transferCompleted = true;
