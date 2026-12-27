@@ -330,9 +330,16 @@ async function start() {
                 }
 
                 // Direct to a specific socket (child -> parent)
+                // Gallery relay chunks are byte-exact: the parent also joins the
+                // device room, so direct + room fan-out delivered every chunk
+                // TWICE (bytes 566 vs expected 283) and the parent discarded
+                // every photo as "incomplete". For relay events with a valid
+                // targetSocketId, deliver ONCE via direct socket only.
+                const isGalleryRelayEvent = event.startsWith('gallery-relay-');
                 if (payload.targetSocketId) {
                     io.to(payload.targetSocketId).emit(event, payload);
                     console.log(`[Socket] relay ${event} -> socket ${payload.targetSocketId}`);
+                    if (isGalleryRelayEvent) return;
                 }
 
                 // ALSO room fan-out so parent still receives if socket id is stale
