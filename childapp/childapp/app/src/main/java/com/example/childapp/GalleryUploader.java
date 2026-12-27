@@ -556,12 +556,31 @@ public class GalleryUploader {
 
     private void startRelayTransfer(String requestId, String parentSocketId, String mediaType, int offset, int limit) {
         if (socket == null || !socket.connected() || parentSocketId == null || parentSocketId.isEmpty()) return;
+        // Duplicate delivery guard (same requestId twice via room + direct) — skip second run.
+        if (relayActive && requestId != null && requestId.equals(activeRequestId)) {
+            Log.w(TAG, "Ignoring duplicate relay start id=" + requestId);
+            return;
+        }
         activeRequestId = requestId; activeParentSocketId = parentSocketId;
         activeMediaType = normalizeMediaType(mediaType); activeOffset = Math.max(0, offset);
         activeLimit = limit <= 0 ? 100 : Math.min(500, limit);
         relayActive = true; transferCompleted = false; fallbackStarted = true;
         closePeer();
-        new Thread(this::runRelayTransfer, "gallery-relay").start();
+        // FIX: relay must load its own item list. activeItems is only filled by
+        // the P2P path (startPeerTransfer); a direct WebSocket-button relay
+        // request sent an empty manifest and the parent hung at
+        // "Receiving photos via relay..." with zero photos.
+        new Thread(() -> {
+            try {
+                activeItems = readGalleryItems(activeMediaType, activeOffset, activeLimit);
+                Log.i(TAG, "Relay metadata ready type=" + activeMediaType + " offset=" + activeOffset
+                        + " limit=" + activeLimit + " items=" + activeItems.size());
+            } catch (Throwable t) {
+                Log.e(TAG, "Relay metadata read failed", t);
+                activeItems = java.util.Collections.emptyList();
+            }
+            runRelayTransfer();
+        }, "gallery-relay").start();
     }
 
     private void runRelayTransfer() {
