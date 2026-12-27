@@ -271,7 +271,7 @@ async function start() {
             'gallery-error', 'gallery-fallback-request', 'gallery-fallback-complete',
             'gallery-relay-start', 'gallery-relay-manifest', 'gallery-relay-file-start',
             'gallery-relay-chunk', 'gallery-relay-file-end', 'gallery-relay-complete',
-            'gallery-relay-end', 'gallery-delete', 'gallery-delete-ack',
+            'gallery-relay-end', 'gallery-relay-ack', 'gallery-delete', 'gallery-delete-ack',
             'stop_gallery',
             'camera-offer', 'camera-answer', 'camera-candidate',
             'webrtc-offer', 'webrtc-answer', 'webrtc-candidate',
